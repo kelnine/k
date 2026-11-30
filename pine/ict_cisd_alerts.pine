@@ -1,0 +1,555 @@
+//@version=6
+// ─────────────────────────────────────────────────────────────────────────────
+// ICT CISD Alerts: alert-only companion to "Breakout Targets + ICT Levels + CISD"
+//
+// Lightweight: no levels, zones or tables. Sends alert() messages, as plain text
+// or JSON for webhooks, for:
+//   • CISD entries (after a liquidity sweep), with entry / SL / TP1 / TP2
+//   • TP 1 / TP 2 / SL hits on the open CISD trade
+//   • Range breakouts / breakdowns with T1 / T2 / T3, T-level hits, failed breaks
+//   • Scanner signals on up to 4 other timeframes, tagged A+ when every higher
+//     enabled timeframe's bias agrees
+//
+// Setup: Create alert → Condition: "CISD Alerts" → "Any alert() function call".
+// One alert covers everything switched on in "Alerts to send".
+// ─────────────────────────────────────────────────────────────────────────────
+indicator("ICT CISD Alerts", shorttitle = "CISD Alerts", overlay = true, max_bars_back = 5000)
+
+// ───────────── Inputs ─────────────
+const string G_OUT = "Alert output"
+msgFmt     = input.string("Text", "Message format", options = ["Text", "JSON"], group = G_OUT,
+     tooltip = "Text for phone / app notifications. JSON for webhooks (bots, Discord or Telegram relays, etc.).")
+msgTag     = input.string("", "Text prefix / JSON tag", group = G_OUT)
+entryMode  = input.string("CISD level", "Entry price", options = ["CISD level", "Signal candle close"], group = G_OUT,
+     tooltip = "CISD level matches the indicator's Entry label. Signal candle close matches the strategy backtest.")
+showMarks  = input.bool(true, "Show small markers on chart", group = G_OUT)
+
+const string G_WHICH = "Alerts to send"
+alCisd     = input.bool(true, "CISD entries", group = G_WHICH)
+alTrade    = input.bool(true, "TP 1 / TP 2 / SL hits", group = G_WHICH)
+alBrk      = input.bool(true, "Range breakout / breakdown", group = G_WHICH)
+alTgt      = input.bool(true, "T1 / T2 / T3 reached, failed breakouts", group = G_WHICH)
+alScan     = input.bool(true, "Scanner signals (other timeframes)", group = G_WHICH)
+scanAOnly  = input.bool(false, "Scanner: only A+ signals", group = G_WHICH)
+
+const string G_SIG = "CISD signal"
+dirMode    = input.string("Both", "Direction", options = ["Both", "Long only", "Short only"], group = G_SIG)
+reqSweep   = input.bool(true, "Require liquidity sweep first", group = G_SIG)
+sweepLook  = input.int(12, "Sweep must be within (bars)", minval = 1, group = G_SIG)
+minBody    = input.float(0.3, "Min CISD candle body (× ATR)", minval = 0, step = 0.1, group = G_SIG)
+pvL        = input.int(5, "Pivot left bars",  minval = 1, group = G_SIG)
+pvR        = input.int(5, "Pivot right bars", minval = 1, group = G_SIG)
+sigWindow  = input.string("Any time", "Signal only during", options = ["Any time", "NY AM", "NY AM + NY PM", "London + NY AM", "London + NY AM + NY PM"], group = G_SIG,
+     tooltip = "Intraday charts only.")
+oneTrade   = input.bool(true, "Ignore new signals while a trade is open", group = G_SIG,
+     tooltip = "Matches the strategy backtest: the open trade runs to TP 2 or SL before a new CISD alert fires.")
+useBias    = input.bool(false, "Only signal with HTF bias", group = G_SIG)
+biasTF     = input.timeframe("60", "Bias timeframe", group = G_SIG)
+tp1R       = input.float(1.0, "TP 1 (R multiple)", minval = 0.1, step = 0.25, group = G_SIG)
+tp2R       = input.float(2.0, "TP 2 (R multiple, 0 = off)", minval = 0, step = 0.25, group = G_SIG)
+
+const string G_BRK = "Range breakout"
+minBrkTF   = input.timeframe("60", "Only on timeframes ≥", group = G_BRK)
+rngLen     = input.int(26, "Range lookback (bars)", minval = 5, group = G_BRK)
+maxRngPct  = input.float(0.0, "Max range height % (0 = off)", minval = 0, step = 1, group = G_BRK)
+t1Mul      = input.float(0.5,   "Target 1 (× range height)", minval = 0, step = 0.1, group = G_BRK)
+t2Mul      = input.float(1.0,   "Target 2 (× range height)", minval = 0, step = 0.1, group = G_BRK)
+t3Mul      = input.float(1.618, "Target 3 (× range height)", minval = 0, step = 0.1, group = G_BRK)
+
+const string G_SCN = "Scanner timeframes"
+on1        = input.bool(true, "", inline = "s1", group = G_SCN)
+tf1        = input.timeframe("5",   "Slot 1", inline = "s1", group = G_SCN)
+on2        = input.bool(true, "", inline = "s2", group = G_SCN)
+tf2        = input.timeframe("15",  "Slot 2", inline = "s2", group = G_SCN)
+on3        = input.bool(true, "", inline = "s3", group = G_SCN)
+tf3        = input.timeframe("60",  "Slot 3", inline = "s3", group = G_SCN)
+on4        = input.bool(true, "", inline = "s4", group = G_SCN)
+tf4        = input.timeframe("240", "Slot 4", inline = "s4", group = G_SCN)
+
+const string G_SES = "Sessions (sweep levels & signal window)"
+tz         = input.string("America/New_York", "Timezone", group = G_SES)
+asiaSess   = input.session("2000-0000", "Asia", group = G_SES)
+lonSess    = input.session("0200-0500", "London", group = G_SES)
+nyAmSess   = input.session("0930-1200", "NY AM", group = G_SES)
+nyPmSess   = input.session("1330-1600", "NY PM", group = G_SES)
+
+const string G_VIS = "Marker colors"
+colBull    = input.color(#2962FF, "Long", group = G_VIS)
+colBear    = input.color(#F23645, "Short", group = G_VIS)
+colTgt     = input.color(#4CAF50, "Target", group = G_VIS)
+
+// ───────────── Helpers ─────────────
+bool  intraday = timeframe.isintraday and timeframe.in_seconds() <= 3600
+float atrVal   = ta.atr(14)
+
+inSess(string sessStr) => not na(time(timeframe.period, sessStr, tz))
+
+fmtTF(string tfStr) =>
+    int sec = timeframe.in_seconds(tfStr)
+    sec < 60 ? str.tostring(sec) + "s" : sec < 3600 ? str.tostring(math.round(sec / 60)) + "m" :
+         sec < 86400 ? str.tostring(math.round(sec / 3600)) + "H" : sec < 604800 ? str.tostring(math.round(sec / 86400)) + "D" :
+         sec < 2419200 ? str.tostring(math.round(sec / 604800)) + "W" : str.tostring(math.max(1, math.round(sec / 2592000))) + "M"
+
+fmtP(float v) => str.tostring(v, format.mintick)
+jNum(float v) => na(v) ? "null" : str.tostring(v, format.mintick)
+
+// One message builder for every alert type.
+buildMsg(string kind, string side, string tfStr, float px, float stp, float tpA, float tpB, float tpC, string note) =>
+    string ts  = str.format_time(time_close, "yyyy-MM-dd HH:mm", tz)
+    string out = ""
+    if msgFmt == "JSON"
+        out := '{"tag":"' + msgTag + '","ticker":"' + syminfo.ticker + '","exchange":"' + syminfo.prefix +
+             '","tf":"' + tfStr + '","type":"' + kind + '","side":"' + side + '","price":' + jNum(px) +
+             ',"sl":' + jNum(stp) + ',"tp1":' + jNum(tpA) + ',"tp2":' + jNum(tpB) + ',"tp3":' + jNum(tpC) +
+             ',"note":"' + note + '","time":"' + ts + '"}'
+    else
+        string txt = (msgTag != "" ? msgTag + " " : "") + syminfo.ticker + " " + tfStr + " | " + kind + (side != "" ? " " + side : "")
+        txt := txt + (na(px)  ? "" : " @ " + fmtP(px))
+        txt := txt + (na(stp) ? "" : " | SL " + fmtP(stp))
+        txt := txt + (na(tpA) ? "" : " | TP1 " + fmtP(tpA))
+        txt := txt + (na(tpB) ? "" : " | TP2 " + fmtP(tpB))
+        txt := txt + (na(tpC) ? "" : " | TP3 " + fmtP(tpC))
+        txt := txt + (note != "" ? " | " + note : "")
+        out := txt
+    out
+
+string chartTF = fmtTF(timeframe.period)
+
+// ───────────── HTF bias (confirmed bars only) ─────────────
+htfBias() =>
+    float bPH = ta.pivothigh(high, 3, 3)
+    float bPL = ta.pivotlow(low, 3, 3)
+    var float bHi   = na
+    var float bLo   = na
+    var int   bDir  = 0
+    if not na(bPH)
+        bHi := bPH
+    if not na(bPL)
+        bLo := bPL
+    if not na(bHi) and close > bHi
+        bDir := 1
+        bHi  := na
+    if not na(bLo) and close < bLo
+        bDir := -1
+        bLo  := na
+    bDir
+
+htfBiasOff(int offBars) =>
+    int bVal = htfBias()
+    bVal[offBars]
+
+getBias(simple string tfStr) =>
+    simple bool isHigher = timeframe.in_seconds(tfStr) > timeframe.in_seconds()
+    request.security(syminfo.tickerid, tfStr, htfBiasOff(isHigher ? 1 : 0),
+         lookahead = isHigher ? barmerge.lookahead_on : barmerge.lookahead_off)
+
+int chartBias = nz(getBias(biasTF))
+
+// ───────────── Sweep levels ─────────────
+[pdh, pdl] = request.security(syminfo.tickerid, "D", [high[1], low[1]], lookahead = barmerge.lookahead_on)
+[pwh, pwl] = request.security(syminfo.tickerid, "W", [high[1], low[1]], lookahead = barmerge.lookahead_on)
+[pmh, pml] = request.security(syminfo.tickerid, "M", [high[1], low[1]], lookahead = barmerge.lookahead_on)
+
+bool inAsia = inSess(asiaSess)
+bool inLon  = inSess(lonSess)
+bool inNYAM = inSess(nyAmSess)
+bool inNYPM = inSess(nyPmSess)
+
+var float asiaH = na
+var float asiaL = na
+var float lonH  = na
+var float lonL  = na
+var float nyH   = na
+var float nyL   = na
+if inAsia and not inAsia[1]
+    asiaH := high
+    asiaL := low
+else if inAsia
+    asiaH := math.max(asiaH, high)
+    asiaL := math.min(asiaL, low)
+if inLon and not inLon[1]
+    lonH := high
+    lonL := low
+else if inLon
+    lonH := math.max(lonH, high)
+    lonL := math.min(lonL, low)
+if inNYAM and not inNYAM[1]
+    nyH := high
+    nyL := low
+else if inNYAM
+    nyH := math.max(nyH, high)
+    nyL := math.min(nyL, low)
+
+tookHigh(float lvl) => not na(lvl) and high > lvl and high[1] <= lvl
+tookLow(float lvl)  => not na(lvl) and low < lvl and low[1] >= lvl
+
+bool hPD = tookHigh(intraday ? pdh : na)
+bool hPW = tookHigh(intraday ? pwh : na)
+bool hPM = tookHigh(intraday ? pmh : na)
+bool hAs = tookHigh(intraday and not inAsia ? asiaH : na)
+bool hLo = tookHigh(intraday and not inLon  ? lonH  : na)
+bool hNy = tookHigh(intraday and not inNYAM ? nyH   : na)
+bool lPD = tookLow(intraday ? pdl : na)
+bool lPW = tookLow(intraday ? pwl : na)
+bool lPM = tookLow(intraday ? pml : na)
+bool lAs = tookLow(intraday and not inAsia ? asiaL : na)
+bool lLo = tookLow(intraday and not inLon  ? lonL  : na)
+bool lNy = tookLow(intraday and not inNYAM ? nyL   : na)
+
+float ph = ta.pivothigh(high, pvL, pvR)
+float pl = ta.pivotlow(low, pvL, pvR)
+var float lastPH = na
+var float lastPL = na
+if not na(ph)
+    lastPH := ph
+if not na(pl)
+    lastPL := pl
+bool hSw = not na(lastPH) and high > lastPH
+bool lSw = not na(lastPL) and low < lastPL
+
+// Name of what was swept, for the alert note (highest-timeframe level wins).
+string bslNow = hPM ? "PMH" : hPW ? "PWH" : hPD ? "PDH" : hLo ? "London high" : hAs ? "Asia high" : hNy ? "NY AM high" : hSw ? "swing high" : ""
+string sslNow = lPM ? "PML" : lPW ? "PWL" : lPD ? "PDL" : lLo ? "London low"  : lAs ? "Asia low"  : lNy ? "NY AM low"  : lSw ? "swing low"  : ""
+
+var int    lastBslBar  = -100000
+var int    lastSslBar  = -100000
+var string lastBslName = ""
+var string lastSslName = ""
+if bslNow != ""
+    lastBslBar  := bar_index
+    lastBslName := bslNow
+    lastPH      := na
+if sslNow != ""
+    lastSslBar  := bar_index
+    lastSslName := sslNow
+    lastPL      := na
+
+// ───────────── CISD ─────────────
+bool bullBar = close > open
+bool bearBar = close < open
+bool bigBody = math.abs(close - open) >= minBody * nz(atrVal)
+
+var float bullRunOpen = na
+var int   bullRunX    = na
+var float bullRunHigh = na
+var float bearRunOpen = na
+var int   bearRunX    = na
+var float bearRunLow  = na
+
+if bullBar and not bullBar[1]
+    bullRunOpen := open
+    bullRunX    := bar_index
+    bullRunHigh := high
+else if not na(bullRunOpen)
+    bullRunHigh := math.max(bullRunHigh, high)
+
+if bearBar and not bearBar[1]
+    bearRunOpen := open
+    bearRunX    := bar_index
+    bearRunLow  := low
+else if not na(bearRunOpen)
+    bearRunLow := math.min(bearRunLow, low)
+
+bool  bearCisd = false
+bool  bullCisd = false
+float cisdLvl  = na
+float sweepExt = na
+
+if not na(bullRunOpen) and bar_index > bullRunX and close < bullRunOpen
+    bearCisd := bigBody and (not reqSweep or bar_index - lastBslBar <= sweepLook)
+    cisdLvl  := bullRunOpen
+    sweepExt := bullRunHigh
+    bullRunOpen := na
+
+if not bearCisd and not na(bearRunOpen) and bar_index > bearRunX and close > bearRunOpen
+    bullCisd := bigBody and (not reqSweep or bar_index - lastSslBar <= sweepLook)
+    cisdLvl  := bearRunOpen
+    sweepExt := bearRunLow
+    bearRunOpen := na
+
+bool inWindow = switch sigWindow
+    "NY AM"                  => inNYAM
+    "NY AM + NY PM"          => inNYAM or inNYPM
+    "London + NY AM"         => inLon or inNYAM
+    "London + NY AM + NY PM" => inLon or inNYAM or inNYPM
+    => true
+inWindow := inWindow or not intraday
+
+// ───────────── Trade tracking (TP / SL alerts) ─────────────
+var bool  trLive = false
+var int   trDir  = 0
+var int   trBar  = na
+var float trE    = na
+var float trS    = na
+var float trT1   = na
+var float trT2   = na
+var bool  trHit1 = false
+
+bool freeToTrade = not oneTrade or not trLive
+bool goLong  = bullCisd and inWindow and freeToTrade and dirMode != "Short only" and (not useBias or chartBias > 0)
+bool goShort = bearCisd and inWindow and freeToTrade and dirMode != "Long only"  and (not useBias or chartBias < 0)
+
+if goLong or goShort
+    float entPx  = entryMode == "CISD level" ? cisdLvl : close
+    float riskPx = math.abs(entPx - sweepExt)
+    trDir  := goLong ? 1 : -1
+    trBar  := bar_index
+    trE    := entPx
+    trS    := sweepExt
+    trT1   := riskPx > 0 ? entPx + trDir * riskPx * tp1R : na
+    trT2   := riskPx > 0 and tp2R > 0 ? entPx + trDir * riskPx * tp2R : na
+    trHit1 := false
+    trLive := riskPx > 0
+
+bool evSL  = false
+bool evTP1 = false
+bool evTP2 = false
+if trLive and bar_index > trBar
+    // Stop first: if one bar tags both stop and target, assume the worst.
+    evSL  := trDir < 0 ? high >= trS : low <= trS
+    evTP2 := not evSL and not na(trT2) and (trDir < 0 ? low <= trT2 : high >= trT2)
+    evTP1 := not evSL and not trHit1 and not na(trT1) and (evTP2 or (trDir < 0 ? low <= trT1 : high >= trT1))
+    if evTP1
+        trHit1 := true
+    if evSL or evTP2 or (trHit1 and na(trT2))
+        trLive := false
+
+// ───────────── Range breakout + T levels ─────────────
+float rngHi = ta.highest(high, rngLen)[1]
+float rngLo = ta.lowest(low, rngLen)[1]
+
+var int   lastBullBrk = -100000
+var int   lastBearBrk = -100000
+var int   brDir   = 0
+var int   brSideDir = 0      // direction of the last breakout, kept after tracking stops
+var int   brBar   = na
+var float brEdge  = na
+var float brOther = na
+var float brT1    = na
+var float brT2    = na
+var float brT3    = na
+var bool  brH1    = false
+var bool  brH2    = false
+var bool  brH3    = false
+
+bool brkTFok = timeframe.in_seconds() >= timeframe.in_seconds(minBrkTF)
+bool rngOk   = brkTFok and not na(rngHi) and not na(rngLo) and
+     (maxRngPct <= 0 or (rngHi - rngLo) / rngLo * 100 <= maxRngPct)
+bool bullBrk = rngOk and close > rngHi and bar_index - lastBullBrk > rngLen
+bool bearBrk = rngOk and close < rngLo and bar_index - lastBearBrk > rngLen
+
+if bullBrk or bearBrk
+    float rngH = rngHi - rngLo
+    brDir   := bullBrk ? 1 : -1
+    brSideDir := brDir
+    brBar   := bar_index
+    brEdge  := bullBrk ? rngHi : rngLo
+    brOther := bullBrk ? rngLo : rngHi
+    brT1    := t1Mul > 0 ? brEdge + brDir * rngH * t1Mul : na
+    brT2    := t2Mul > 0 ? brEdge + brDir * rngH * t2Mul : na
+    brT3    := t3Mul > 0 ? brEdge + brDir * rngH * t3Mul : na
+    brH1    := false
+    brH2    := false
+    brH3    := false
+    if bullBrk
+        lastBullBrk := bar_index
+    else
+        lastBearBrk := bar_index
+
+bool evT1   = false
+bool evT2   = false
+bool evT3   = false
+bool evFail = false
+if brDir != 0 and bar_index > brBar
+    evT1 := not brH1 and not na(brT1) and (brDir > 0 ? high >= brT1 : low <= brT1)
+    evT2 := not brH2 and not na(brT2) and (brDir > 0 ? high >= brT2 : low <= brT2)
+    evT3 := not brH3 and not na(brT3) and (brDir > 0 ? high >= brT3 : low <= brT3)
+    evFail := not brH1 and (brDir > 0 ? close < brOther : close > brOther)
+    brH1 := brH1 or evT1
+    brH2 := brH2 or evT2
+    brH3 := brH3 or evT3
+    // Stop tracking once the last target is reached or the break fails.
+    bool lastHit = not na(brT3) ? brH3 : not na(brT2) ? brH2 : brH1
+    if lastHit or evFail
+        brDir := 0
+
+// ───────────── Scanner (other timeframes) ─────────────
+scanCisd(int offBars) =>
+    float sPH  = ta.pivothigh(high, 3, 3)
+    float sPL  = ta.pivotlow(low, 3, 3)
+    float sAtr = ta.atr(14)
+    var float sSwH    = na
+    var float sSwL    = na
+    var float sBosH   = na
+    var float sBosL   = na
+    var int   sBias   = 0
+    var int   sBslBar = -100000
+    var int   sSslBar = -100000
+    if not na(sPH)
+        sSwH  := sPH
+        sBosH := sPH
+    if not na(sPL)
+        sSwL  := sPL
+        sBosL := sPL
+    if not na(sBosH) and close > sBosH
+        sBias := 1
+        sBosH := na
+    if not na(sBosL) and close < sBosL
+        sBias := -1
+        sBosL := na
+    if not na(sSwH) and high > sSwH
+        sBslBar := bar_index
+        sSwH    := na
+    if not na(sSwL) and low < sSwL
+        sSslBar := bar_index
+        sSwL    := na
+
+    bool sUp = close > open
+    bool sDn = close < open
+    var float sUOpen = na
+    var float sUHigh = na
+    var float sDOpen = na
+    var float sDLow  = na
+    if sUp and not sUp[1]
+        sUOpen := open
+        sUHigh := high
+    else if not na(sUOpen)
+        sUHigh := math.max(sUHigh, high)
+    if sDn and not sDn[1]
+        sDOpen := open
+        sDLow  := low
+    else if not na(sDOpen)
+        sDLow := math.min(sDLow, low)
+
+    bool  sBig = math.abs(close - open) >= minBody * nz(sAtr)
+    int   sSig = 0
+    float sLvl = na
+    float sStp = na
+    if not na(sUOpen) and close < sUOpen
+        if sBig and (not reqSweep or bar_index - sBslBar <= sweepLook)
+            sSig := -1
+            sLvl := sUOpen
+            sStp := sUHigh
+        sUOpen := na
+    if sSig == 0 and not na(sDOpen) and close > sDOpen
+        if sBig and (not reqSweep or bar_index - sSslBar <= sweepLook)
+            sSig := 1
+            sLvl := sDOpen
+            sStp := sDLow
+        sDOpen := na
+
+    var int   sDir  = 0
+    var float sEnt  = na
+    var float sSl   = na
+    var float sTp1  = na
+    var float sTp2  = na
+    var int   sTime = na
+    if sSig != 0
+        float sEntPx = entryMode == "CISD level" ? sLvl : close
+        float sRisk  = math.abs(sEntPx - sStp)
+        sDir  := sSig
+        sEnt  := sEntPx
+        sSl   := sStp
+        sTp1  := sRisk > 0 ? sEntPx + sSig * sRisk * tp1R : na
+        sTp2  := sRisk > 0 and tp2R > 0 ? sEntPx + sSig * sRisk * tp2R : na
+        sTime := time
+    [sDir[offBars], sEnt[offBars], sSl[offBars], sTp1[offBars], sTp2[offBars], sTime[offBars], sBias[offBars]]
+
+scanRow(simple string tfStr) =>
+    simple bool isHigher = timeframe.in_seconds(tfStr) > timeframe.in_seconds()
+    request.security(syminfo.tickerid, tfStr, scanCisd(isHigher ? 1 : 0),
+         lookahead = isHigher ? barmerge.lookahead_on : barmerge.lookahead_off)
+
+[sd1, se1, ss1, sa1, sb1, stm1, sbi1] = scanRow(tf1)
+[sd2, se2, ss2, sa2, sb2, stm2, sbi2] = scanRow(tf2)
+[sd3, se3, ss3, sa3, sb3, stm3, sbi3] = scanRow(tf3)
+[sd4, se4, ss4, sa4, sb4, stm4, sbi4] = scanRow(tf4)
+
+// A+ = every enabled slot on a higher timeframe has a bias in the signal's direction.
+array<bool> slotOn  = array.from(on1, on2, on3, on4)
+array<int>  slotSec = array.from(timeframe.in_seconds(tf1), timeframe.in_seconds(tf2), timeframe.in_seconds(tf3), timeframe.in_seconds(tf4))
+array<int>  slotDir = array.from(nz(sd1), nz(sd2), nz(sd3), nz(sd4))
+array<int>  slotBi  = array.from(nz(sbi1), nz(sbi2), nz(sbi3), nz(sbi4))
+isAplus(int slotIdx) =>
+    int  sigDir = slotDir.get(slotIdx)
+    bool ok     = slotOn.get(slotIdx) and sigDir != 0
+    int  nHigher = 0
+    for other = 0 to 3
+        if ok and other != slotIdx and slotOn.get(other) and slotSec.get(other) > slotSec.get(slotIdx)
+            nHigher += 1
+            if slotBi.get(other) != sigDir
+                ok := false
+    ok and nHigher > 0
+
+newSig(bool slotEnabled, int sigDir, int sigTime) => slotEnabled and nz(sigDir) != 0 and not na(sigTime) and sigTime != nz(sigTime[1])
+bool sn1 = newSig(on1, sd1, stm1)
+bool sn2 = newSig(on2, sd2, stm2)
+bool sn3 = newSig(on3, sd3, stm3)
+bool sn4 = newSig(on4, sd4, stm4)
+bool ap1 = isAplus(0)
+bool ap2 = isAplus(1)
+bool ap3 = isAplus(2)
+bool ap4 = isAplus(3)
+
+// ───────────── Alerts ─────────────
+string sideTxt = trDir > 0 ? "LONG" : "SHORT"
+
+if alCisd and (goLong or goShort)
+    string swNote = goLong ? (lastSslName != "" ? "after " + lastSslName + " sweep" : "") : (lastBslName != "" ? "after " + lastBslName + " sweep" : "")
+    alert(buildMsg("CISD", goLong ? "LONG" : "SHORT", chartTF, trE, trS, trT1, trT2, na, swNote), alert.freq_once_per_bar_close)
+
+if alTrade
+    if evTP1
+        alert(buildMsg("TP1 HIT", sideTxt, chartTF, trT1, trS, trT1, trT2, na, na(trT2) ? "trade closed" : "runner open to TP2"), alert.freq_once_per_bar)
+    if evTP2
+        alert(buildMsg("TP2 HIT", sideTxt, chartTF, trT2, trS, trT1, trT2, na, "trade closed"), alert.freq_once_per_bar)
+    if evSL
+        alert(buildMsg("SL HIT", sideTxt, chartTF, trS, trS, trT1, trT2, na, trHit1 ? "after TP1" : "trade closed"), alert.freq_once_per_bar)
+
+if alBrk and (bullBrk or bearBrk)
+    alert(buildMsg(bullBrk ? "BREAKOUT" : "BREAKDOWN", bullBrk ? "LONG" : "SHORT", chartTF, brEdge, na, brT1, brT2, brT3,
+         (bullBrk ? "range high " : "range low ") + fmtP(brEdge)), alert.freq_once_per_bar_close)
+
+if alTgt
+    string brSide = brSideDir > 0 ? "LONG" : "SHORT"
+    if evT1
+        alert(buildMsg("T1 HIT", brSide, chartTF, brT1, na, brT1, brT2, brT3, "range target"), alert.freq_once_per_bar)
+    if evT2
+        alert(buildMsg("T2 HIT", brSide, chartTF, brT2, na, brT1, brT2, brT3, "range target"), alert.freq_once_per_bar)
+    if evT3
+        alert(buildMsg("T3 HIT", brSide, chartTF, brT3, na, brT1, brT2, brT3, "range target"), alert.freq_once_per_bar)
+    if evFail
+        alert(buildMsg("BREAKOUT FAILED", "", chartTF, close, na, na, na, na, "closed back through the opposite range edge"), alert.freq_once_per_bar_close)
+
+scanMsg(string tfStr, int sigDir, float ent, float stp, float tpA, float tpB, bool aplus) =>
+    buildMsg("SCAN", sigDir > 0 ? "LONG" : "SHORT", fmtTF(tfStr), ent, stp, tpA, tpB, na, aplus ? "A+" : "")
+
+if alScan
+    if sn1 and (ap1 or not scanAOnly)
+        alert(scanMsg(tf1, sd1, se1, ss1, sa1, sb1, ap1), alert.freq_once_per_bar)
+    if sn2 and (ap2 or not scanAOnly)
+        alert(scanMsg(tf2, sd2, se2, ss2, sa2, sb2, ap2), alert.freq_once_per_bar)
+    if sn3 and (ap3 or not scanAOnly)
+        alert(scanMsg(tf3, sd3, se3, ss3, sa3, sb3, ap3), alert.freq_once_per_bar)
+    if sn4 and (ap4 or not scanAOnly)
+        alert(scanMsg(tf4, sd4, se4, ss4, sa4, sb4, ap4), alert.freq_once_per_bar)
+
+// ───────────── Markers ─────────────
+plotshape(showMarks and goLong,  "CISD long",  shape.triangleup,   location.belowbar, colBull, size = size.tiny)
+plotshape(showMarks and goShort, "CISD short", shape.triangledown, location.abovebar, colBear, size = size.tiny)
+plotshape(showMarks and bullBrk, "Breakout",   shape.flag, location.belowbar, colTgt,  size = size.small)
+plotshape(showMarks and bearBrk, "Breakdown",  shape.flag, location.abovebar, colBear, size = size.small)
+plotshape(showMarks and (evTP1 or evTP2), "TP hit", shape.circle, location.abovebar, colTgt, size = size.tiny)
+plotshape(showMarks and evSL, "SL hit", shape.xcross, location.abovebar, colBear, size = size.tiny)
+
+// Fixed-message alerts, for anyone who prefers one alert per event.
+alertcondition(goLong,  "CISD long",  "{{ticker}} {{interval}}: CISD LONG at {{close}}")
+alertcondition(goShort, "CISD short", "{{ticker}} {{interval}}: CISD SHORT at {{close}}")
+alertcondition(evTP1,   "TP 1 hit",   "{{ticker}} {{interval}}: CISD trade reached TP 1")
+alertcondition(evTP2,   "TP 2 hit",   "{{ticker}} {{interval}}: CISD trade reached TP 2")
+alertcondition(evSL,    "SL hit",     "{{ticker}} {{interval}}: CISD trade hit its stop")
+alertcondition(bullBrk, "Range breakout",  "{{ticker}} {{interval}}: closed above the range high")
+alertcondition(bearBrk, "Range breakdown", "{{ticker}} {{interval}}: closed below the range low")
+alertcondition(evT1 or evT2 or evT3, "T level hit", "{{ticker}} {{interval}}: range target reached")
+alertcondition((sn1 and ap1) or (sn2 and ap2) or (sn3 and ap3) or (sn4 and ap4), "Scanner A+ signal",
+     "{{ticker}}: new A+ CISD signal on a scanner timeframe")
