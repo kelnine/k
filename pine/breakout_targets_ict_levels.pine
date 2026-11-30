@@ -367,12 +367,14 @@ if bullBrk or bearBrk
          style = label.style_label_left, color = colRng, textcolor = chart.bg_color, size = lblSz))
     brkLines.push(line.new(xOth, other, bar_index, other, color = color.new(colRng, 50), style = line.style_dotted, extend = extend.right))
     float last = na
-    for [i, r] in array.from(t1, t2, t3)
-        if r > 0
-            float p = up ? edge + h * r : edge - h * r
+    array<float> tMults = array.from(t1, t2, t3)
+    for tIdx = 0 to 2
+        float tMul = tMults.get(tIdx)
+        if tMul > 0
+            float p = up ? edge + h * tMul : edge - h * tMul
             last := p
             brkLines.push(line.new(bar_index, p, bar_index + 1, p, color = colTgt, width = 2, extend = extend.right))
-            brkLabels.push(label.new(xl, p, "T" + str.tostring(i + 1) + " (" + str.tostring(r) + "x)  " + str.tostring(p, format.mintick),
+            brkLabels.push(label.new(xl, p, "T" + str.tostring(tIdx + 1) + " (" + str.tostring(tMul) + "x)  " + str.tostring(p, format.mintick),
                  style = label.style_label_left, color = colTgt, textcolor = color.white, size = lblSz))
     // Title sits just beyond the furthest target, starting at the breakout bar,
     // so it never collides with the target labels in the right-hand column.
@@ -686,10 +688,10 @@ var array<line>  cisdLines  = array.new<line>()
 var array<label> cisdLabels = array.new<label>()
 
 if bearCisd or bullCisd
-    color c = bearCisd ? colBear : colBull
+    color cisdCol = bearCisd ? colBear : colBull
     cisdX := clampX(cisdX)
-    cisdLines.push(line.new(cisdX, cisdLvl, bar_index, cisdLvl, color = c, width = 2))
-    cisdLabels.push(label.new(math.round((cisdX + bar_index) / 2), cisdLvl, "CISD", color = color(na), textcolor = c, size = size.tiny,
+    cisdLines.push(line.new(cisdX, cisdLvl, bar_index, cisdLvl, color = cisdCol, width = 2))
+    cisdLabels.push(label.new(math.round((cisdX + bar_index) / 2), cisdLvl, "CISD", color = color(na), textcolor = cisdCol, size = size.tiny,
          style = bearCisd ? label.style_label_up : label.style_label_down))
     capLines(cisdLines, maxSig)
     capLabels(cisdLabels, maxSig)
@@ -849,12 +851,12 @@ scanCisd(int off) =>
     var int   tTime = na
     var int   tSt   = 0
     if sig != 0
-        float r = math.abs(sE - sS)
+        float tRisk = math.abs(sE - sS)
         tDir  := sig
         tE    := sE
         tS    := sS
-        tT1   := r > 0 and tp1R > 0 ? sE + sig * r * tp1R : na
-        tT2   := r > 0 and tp2R > 0 ? sE + sig * r * tp2R : na
+        tT1   := tRisk > 0 and tp1R > 0 ? sE + sig * tRisk * tp1R : na
+        tT2   := tRisk > 0 and tp2R > 0 ? sE + sig * tRisk * tp2R : na
         tBar  := bar_index
         tTime := time
         tSt   := 0
@@ -947,43 +949,43 @@ var table scanT = table.new(scanPos, 7, 5, bgcolor = color.new(chart.bg_color, 5
 cellTxt(int c, int r, string t, color tc, color bg) =>
     table.cell(scanT, c, r, t, text_color = tc, bgcolor = bg, text_size = scanSz)
 
-drawRow(int r, string tf, int d, float e, float s, float a, int st, int ag, int bi, bool ap) =>
+drawRow(int row, string tf, int d, float e, float s, float a, int st, int ag, int bi, bool ap) =>
     color fg = chart.fg_color
-    cellTxt(0, r, ap ? fmtTF(tf) + " A+" : fmtTF(tf), ap ? #131722 : fg, ap ? #FFC107 : color(na))
-    cellTxt(1, r, bi > 0 ? "Bull" : bi < 0 ? "Bear" : "—", bi != 0 ? color.white : fg,
+    cellTxt(0, row, ap ? fmtTF(tf) + " A+" : fmtTF(tf), ap ? #131722 : fg, ap ? #FFC107 : color(na))
+    cellTxt(1, row, bi > 0 ? "Bull" : bi < 0 ? "Bear" : "—", bi != 0 ? color.white : fg,
          bi > 0 ? color.new(colBull, 15) : bi < 0 ? color.new(colBear, 15) : color(na))
     if d == 0
-        for c = 2 to 6
-            cellTxt(c, r, "—", fg, color(na))
+        for col = 2 to 6
+            cellTxt(col, row, "—", fg, color(na))
     else
         bool  fresh = st == 0 and ag <= 2
         color dc    = d > 0 ? colBull : colBear
-        cellTxt(2, r, (d > 0 ? "LONG" : "SHORT") + " · " + str.tostring(ag), color.white, fresh ? dc : color.new(dc, 45))
-        cellTxt(3, r, fmtP(e), fg, color(na))
-        cellTxt(4, r, fmtP(s), color.white, color.new(colBear, 25))
-        cellTxt(5, r, fmtP(a), color.white, color.new(colTgt, 25))
+        cellTxt(2, row, (d > 0 ? "LONG" : "SHORT") + " · " + str.tostring(ag), color.white, fresh ? dc : color.new(dc, 45))
+        cellTxt(3, row, fmtP(e), fg, color(na))
+        cellTxt(4, row, fmtP(s), color.white, color.new(colBear, 25))
+        cellTxt(5, row, fmtP(a), color.white, color.new(colTgt, 25))
         string stT = st == 0 ? "Active" : st == 1 ? "TP1 ✓" : st == 2 ? "TP2 ✓" : st == -1 ? "SL ✗" : "TP1 ✓ / SL"
         color  stC = st == 0 ? fg : st > 0 and st < 3 ? colTgt : colBear
-        cellTxt(6, r, stT, st == 0 ? fg : color.white, st == 0 ? color(na) : color.new(stC, 10))
+        cellTxt(6, row, stT, st == 0 ? fg : color.white, st == 0 ? color(na) : color.new(stC, 10))
 
 if showScan and barstate.islast
     table.clear(scanT, 0, 0, 6, 4)
     color hc = color.new(chart.fg_color, 88)
     array<string> hdr = array.from("TF", "Bias", "Signal · bars ago", "Entry", "SL", "TP 1", "Status")
-    for [c, h] in hdr
-        cellTxt(c, 0, h, chart.fg_color, hc)
-    int r = 1
+    for hIdx = 0 to hdr.size() - 1
+        cellTxt(hIdx, 0, hdr.get(hIdx), chart.fg_color, hc)
+    int row = 1
     if on1
-        drawRow(r, tf1, d1, e1, s1, a1, st1, ag1, bi1, ap1)
-        r += 1
+        drawRow(row, tf1, d1, e1, s1, a1, st1, ag1, bi1, ap1)
+        row += 1
     if on2
-        drawRow(r, tf2, d2, e2, s2, a2, st2, ag2, bi2, ap2)
-        r += 1
+        drawRow(row, tf2, d2, e2, s2, a2, st2, ag2, bi2, ap2)
+        row += 1
     if on3
-        drawRow(r, tf3, d3, e3, s3, a3, st3, ag3, bi3, ap3)
-        r += 1
+        drawRow(row, tf3, d3, e3, s3, a3, st3, ag3, bi3, ap3)
+        row += 1
     if on4
-        drawRow(r, tf4, d4, e4, s4, a4, st4, ag4, bi4, ap4)
+        drawRow(row, tf4, d4, e4, s4, a4, st4, ag4, bi4, ap4)
 
 // ───────────── Plots & alerts ─────────────
 plotshape(bearCisd, "Bearish CISD", shape.triangledown, location.abovebar, colBear, size = size.tiny)
