@@ -122,8 +122,8 @@ lblSizeIn  = input.string("small", "Label size", options = ["tiny", "small", "no
 color  colRng  = autoCol ? chart.fg_color : colRngIn
 color  colTL   = autoCol ? chart.fg_color : colTLIn
 color  colOpen = autoCol ? chart.fg_color : colOpenIn
-toSize(string s) =>
-    switch s
+toSize(string sizeName) =>
+    switch sizeName
         "tiny"   => size.tiny
         "normal" => size.normal
         "large"  => size.large
@@ -157,15 +157,15 @@ method reset(Lvl self) =>
     self
 
 // Draws/updates the line; the label text is filled in by the merge pass below.
-method draw(Lvl self, bool show, int x1, float y, string txt, color col, string sty) =>
+method draw(Lvl self, bool show, int x1, float y, string txt, color lvlCol, string sty) =>
     self.on := show and not na(y) and not na(x1)
     if self.on
         int x2 = bar_index + lvlExt
         self.y   := y
         self.txt := txt
         if na(self.ln)
-            self.ln := line.new(clampX(x1), y, x2, y, color = col, style = sty, width = 1)
-            self.lb := label.new(x2, y, "", style = label.style_label_left, color = color(na), textcolor = col, size = lblSz)
+            self.ln := line.new(clampX(x1), y, x2, y, color = lvlCol, style = sty, width = 1)
+            self.lb := label.new(x2, y, "", style = label.style_label_left, color = color(na), textcolor = lvlCol, size = lblSz)
         else
             self.ln.set_xy1(clampX(x1), y)
             self.ln.set_xy2(x2, y)
@@ -173,20 +173,20 @@ method draw(Lvl self, bool show, int x1, float y, string txt, color col, string 
     self
 
 clearAll(array<line> ls, array<label> lbs) =>
-    for l in ls
-        l.delete()
+    for oneLine in ls
+        oneLine.delete()
     ls.clear()
-    for b in lbs
-        b.delete()
+    for oneLabel in lbs
+        oneLabel.delete()
     lbs.clear()
 
-capLines(array<line> a, int n) =>
-    while a.size() > n
-        a.shift().delete()
+capLines(array<line> lineArr, int keepN) =>
+    while lineArr.size() > keepN
+        lineArr.shift().delete()
 
-capLabels(array<label> a, int n) =>
-    while a.size() > n
-        a.shift().delete()
+capLabels(array<label> labelArr, int keepN) =>
+    while labelArr.size() > keepN
+        labelArr.shift().delete()
 
 // ───────────── Pivots / volatility ─────────────
 float ph   = ta.pivothigh(high, pvL, pvR)
@@ -199,10 +199,10 @@ var array<Zone> zones = array.new<Zone>()
 
 newZone(int x, float top, float bot, bool supply) =>
     float m = (top + bot) / 2
-    box  b  = box.new(x, top, bar_index, bot, border_color = colZoneBd, bgcolor = colZoneBg,
+    box  zoneBox  = box.new(x, top, bar_index, bot, border_color = colZoneBd, bgcolor = colZoneBg,
          text = "RB", text_color = color.new(colZoneBd, 20), text_size = size.tiny, text_halign = text.align_right)
-    line ln = line.new(x, m, bar_index, m, color = colZoneBd, style = line.style_dashed)
-    Zone.new(b, ln, top, bot, supply, true, x)
+    line zoneMid = line.new(x, m, bar_index, m, color = colZoneBd, style = line.style_dashed)
+    Zone.new(zoneBox, zoneMid, top, bot, supply, true, x)
 
 if showZones
     if not na(ph)
@@ -272,11 +272,11 @@ if not na(ph)
         dnAY := ph
         dnAX := x
     else if showTL
-        float s = (ph - dnAY) / (x - dnAX)
-        if close < dnAY + s * (bar_index - dnAX)
+        float dnNewSlope = (ph - dnAY) / (x - dnAX)
+        if close < dnAY + dnNewSlope * (bar_index - dnAX)
             if dnLive
                 dnTL.delete()
-            dnSlope := s
+            dnSlope := dnNewSlope
             dnTL := line.new(dnAX, dnAY, x, ph, color = colTL, width = 2)
             dnLive := true
 
@@ -289,11 +289,11 @@ if not na(pl)
         upAY := pl
         upAX := x
     else if showTL
-        float s = (pl - upAY) / (x - upAX)
-        if close > upAY + s * (bar_index - upAX)
+        float upNewSlope = (pl - upAY) / (x - upAX)
+        if close > upAY + upNewSlope * (bar_index - upAX)
             if upLive
                 upTL.delete()
-            upSlope := s
+            upSlope := upNewSlope
             upTL := line.new(upAX, upAY, x, pl, color = colTL, width = 2)
             upLive := true
 
@@ -383,13 +383,13 @@ if bullBrk or bearBrk
              style = up ? label.style_label_lower_left : label.style_label_upper_left)
 
 if barstate.islast
-    for lb in brkLabels
-        lb.set_x(bar_index + tgtExt)
+    for brkLb in brkLabels
+        brkLb.set_x(bar_index + tgtExt)
 
 // ───────────── ICT levels ─────────────
 bool showSess = timeframe.isintraday and timeframe.in_seconds() <= 3600
 
-inSess(string s) => not na(time(timeframe.period, s, tz))
+inSess(string sessStr) => not na(time(timeframe.period, sessStr, tz))
 
 int  nyMin     = hour(time, tz) * 60 + minute(time, tz)
 int  nyMinPrev = nz(nyMin[1], -1)
@@ -397,7 +397,7 @@ bool newDay    = timeframe.change("D")
 // True only on the bar that opens exactly at minute t (NY time). If no bar starts
 // there (e.g. 9:30 on a 1h futures chart, 00:00 on a stock), the level is skipped
 // rather than showing the wrong bar's open.
-atMinute(int t) => nyMin == t and nyMinPrev != t
+atMinute(int minuteOfDay) => nyMin == minuteOfDay and nyMinPrev != minuteOfDay
 
 [pdh, pdl] = request.security(syminfo.tickerid, "D", [high[1], low[1]], lookahead = barmerge.lookahead_on)
 [pwh, pwl] = request.security(syminfo.tickerid, "W", [high[1], low[1]], lookahead = barmerge.lookahead_on)
@@ -562,10 +562,10 @@ if showSess and barstate.islast
     // group's first level share its label ("PDL / PMH  30356.50").
     array<Lvl>   vis = array.new<Lvl>()
     array<float> ys  = array.new<float>()
-    for l in allLvls
-        if l.on
-            vis.push(l)
-            ys.push(l.y)
+    for lvlItem in allLvls
+        if lvlItem.on
+            vis.push(lvlItem)
+            ys.push(lvlItem.y)
     if vis.size() > 0
         array<int> idx = ys.sort_indices(order.ascending)
         float  tol  = nz(atr) * mergeTol
@@ -573,19 +573,19 @@ if showSess and barstate.islast
         string txt  = head.txt
         if idx.size() > 1
             for k = 1 to idx.size() - 1
-                Lvl l = vis.get(idx.get(k))
-                if math.abs(l.y - head.y) <= tol
-                    txt := txt + " / " + l.txt
-                    l.lb.set_text("")
+                Lvl lvlNext = vis.get(idx.get(k))
+                if math.abs(lvlNext.y - head.y) <= tol
+                    txt := txt + " / " + lvlNext.txt
+                    lvlNext.lb.set_text("")
                 else
                     head.lb.set_text(txt + "  " + str.tostring(head.y, format.mintick))
-                    head := l
-                    txt  := l.txt
+                    head := lvlNext
+                    txt  := lvlNext.txt
         head.lb.set_text(txt + "  " + str.tostring(head.y, format.mintick))
 
 // ───────────── Liquidity sweeps ─────────────
-tookHigh(float l) => not na(l) and high > l and high[1] <= l
-tookLow(float l)  => not na(l) and low < l and low[1] >= l
+tookHigh(float lvlPx) => not na(lvlPx) and high > lvlPx and high[1] <= lvlPx
+tookLow(float lvlPx)  => not na(lvlPx) and low < lvlPx and low[1] >= lvlPx
 
 var float lastPH = na
 var float lastPL = na
@@ -715,10 +715,10 @@ var float trT2   = na
 var bool  trHit1 = false
 
 fmt(float p) => str.tostring(p, format.mintick)
-mkLine(int x, float y, color c, string sty) =>
-    na(y) ? line(na) : line.new(x, y, x + tradeExt, y, color = c, style = sty, width = 2)
-mkLabel(int x, float y, string t, color c) =>
-    na(y) ? label(na) : label.new(x + tradeExt, y, t, style = label.style_label_left, color = c, textcolor = color.white, size = lblSz)
+mkLine(int x, float y, color lineCol, string sty) =>
+    na(y) ? line(na) : line.new(x, y, x + tradeExt, y, color = lineCol, style = sty, width = 2)
+mkLabel(int x, float y, string labelText, color labelCol) =>
+    na(y) ? label(na) : label.new(x + tradeExt, y, labelText, style = label.style_label_left, color = labelCol, textcolor = color.white, size = lblSz)
 
 if showTrade and (bearCisd or bullCisd)
     line.delete(trLnE)
@@ -766,12 +766,12 @@ if trLive and bar_index > trBar
     if trSL or trTP2 or (trHit1 and na(trT2)) or bar_index - trBar > MAX_BACK
         trLive := false
     int xEnd = bar_index + (trLive ? tradeExt : 0)
-    for ln in array.from(trLnE, trLnS, trLnT1, trLnT2)
-        if not na(ln)
-            ln.set_x2(xEnd)
-    for lb in array.from(trLbE, trLbS, trLbT1, trLbT2)
-        if not na(lb)
-            lb.set_x(xEnd)
+    for trLn in array.from(trLnE, trLnS, trLnT1, trLnT2)
+        if not na(trLn)
+            trLn.set_x2(xEnd)
+    for trLb in array.from(trLbE, trLbS, trLbT1, trLbT2)
+        if not na(trLb)
+            trLb.set_x(xEnd)
 
 // ───────────── MTF scanner ─────────────
 // Runs a self-contained copy of the CISD model on each slot's timeframe:
@@ -886,9 +886,9 @@ fmtTF(string tf) =>
 
 fmtP(float p) => na(p) ? "—" : str.tostring(p, format.mintick)
 
-callText(string tf, int d, float e, float s, float a, float b, bool ap) =>
+callText(string tf, int d, float e, float stp, float tpA, float tpB, bool ap) =>
     (ap ? "A+ " : "") + syminfo.ticker + " " + fmtTF(tf) + ": " + (d > 0 ? "LONG" : "SHORT") + " CISD  Entry " + fmtP(e) +
-         "  SL " + fmtP(s) + "  TP1 " + fmtP(a) + (na(b) ? "" : "  TP2 " + fmtP(b))
+         "  SL " + fmtP(stp) + "  TP1 " + fmtP(tpA) + (na(tpB) ? "" : "  TP2 " + fmtP(tpB))
 
 [d1, e1, s1, a1, b1, st1, ag1, tm1, bi1] = scanRow(tf1)
 [d2, e2, s2, a2, b2, st2, ag2, tm2, bi2] = scanRow(tf2)
@@ -946,24 +946,24 @@ string scanSz = toSize(scanSzIn)
 var table scanT = table.new(scanPos, 7, 5, bgcolor = color.new(chart.bg_color, 5),
      frame_color = color.new(chart.fg_color, 70), frame_width = 1, border_color = color.new(chart.fg_color, 85), border_width = 1)
 
-cellTxt(int c, int r, string t, color tc, color bg) =>
-    table.cell(scanT, c, r, t, text_color = tc, bgcolor = bg, text_size = scanSz)
+cellTxt(int colIdx, int rowIdx, string cellText, color tc, color bg) =>
+    table.cell(scanT, colIdx, rowIdx, cellText, text_color = tc, bgcolor = bg, text_size = scanSz)
 
-drawRow(int row, string tf, int d, float e, float s, float a, int st, int ag, int bi, bool ap) =>
+drawRow(int row, string tf, int d, float e, float stp, float tpA, int st, int ag, int bi, bool ap) =>
     color fg = chart.fg_color
     cellTxt(0, row, ap ? fmtTF(tf) + " A+" : fmtTF(tf), ap ? #131722 : fg, ap ? #FFC107 : color(na))
     cellTxt(1, row, bi > 0 ? "Bull" : bi < 0 ? "Bear" : "—", bi != 0 ? color.white : fg,
          bi > 0 ? color.new(colBull, 15) : bi < 0 ? color.new(colBear, 15) : color(na))
     if d == 0
-        for col = 2 to 6
-            cellTxt(col, row, "—", fg, color(na))
+        for cellCol = 2 to 6
+            cellTxt(cellCol, row, "—", fg, color(na))
     else
         bool  fresh = st == 0 and ag <= 2
         color dc    = d > 0 ? colBull : colBear
         cellTxt(2, row, (d > 0 ? "LONG" : "SHORT") + " · " + str.tostring(ag), color.white, fresh ? dc : color.new(dc, 45))
         cellTxt(3, row, fmtP(e), fg, color(na))
-        cellTxt(4, row, fmtP(s), color.white, color.new(colBear, 25))
-        cellTxt(5, row, fmtP(a), color.white, color.new(colTgt, 25))
+        cellTxt(4, row, fmtP(stp), color.white, color.new(colBear, 25))
+        cellTxt(5, row, fmtP(tpA), color.white, color.new(colTgt, 25))
         string stT = st == 0 ? "Active" : st == 1 ? "TP1 ✓" : st == 2 ? "TP2 ✓" : st == -1 ? "SL ✗" : "TP1 ✓ / SL"
         color  stC = st == 0 ? fg : st > 0 and st < 3 ? colTgt : colBear
         cellTxt(6, row, stT, st == 0 ? fg : color.white, st == 0 ? color(na) : color.new(stC, 10))
