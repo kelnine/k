@@ -71,7 +71,7 @@ and no trades, statistics or JSON alerts are produced.
 | **ATR zigzag** | The extreme is confirmed once a close is *k*×ATR away from it (default 2.0). | Adaptive |
 
 In the backtest (`BACKTEST_REPORT.md` §2), *held extreme* beat the zigzag on **every** timeframe from 1m to 4h,
-pooled over 10 symbols (for example 5m: −0.11R vs −0.14R; 15m: −0.08R vs −0.11R per trade across all tested
+pooled over 10 symbols (for example 5m: −0.071R vs −0.101R; 15m: −0.037R vs −0.071R per trade, averaged over all tested
 variants). The zigzag's larger confirmation move more often turns setups stale before they can be traded.
 The structure pivots (BOS/CHoCH) use a separate pivot length.
 
@@ -188,8 +188,10 @@ The signals, levels, sizing, filters and lifecycle are identical. The difference
 
 ## 12. Limitations (read these)
 
-* **No profitability claim.** See `BACKTEST_REPORT.md`: with the original defaults the system did **not** show an edge
-  after realistic costs on the tested data.
+* **No profitability claim.** See `BACKTEST_REPORT.md`. With the original defaults the system did **not** show an edge
+  after realistic costs on the tested data. A variant (lookback 200, 10 confirmation bars, both entries, TP2, trend filter)
+  showed a small positive walk-forward edge (about +0.05 to +0.09R per trade) that depends heavily on fees.
+  The recommended settings are in report §9.
 * The Python replica mirrors the Pine logic and is covered by tests, but it has not been run side by side with
   TradingView. Small differences in warm-up and tie-breaking are possible. The TradingView strategy's emulator also handles
   ambiguous bars differently.
@@ -197,3 +199,17 @@ The signals, levels, sizing, filters and lifecycle are identical. The difference
 * Funding is modelled as a constant cost per 8h, not the real funding history.
 * Vest-specific rules (drawdown type, payout schedule, fees, minimum trading days, quantity steps) are inputs and were not verified.
 * Intrabar data is limited by your TradingView plan. Older bars fall back to bar-direction delta.
+
+## 13. Reproducing the backtest
+
+```sh
+cd backtest
+pip install pandas numpy numba pyarrow pytest
+python fetch_data.py DATA_DIR BTCUSDT:2024-11:2026-10 ETHUSDT:2024-11:2026-10   # public Binance archive
+# set DATA in common.py to DATA_DIR, then:
+python -m pytest -q test_engine.py          # logic tests
+python grid_core.py out/A.parquet && python analyze_core.py out/A.parquet
+python grid_filters.py out/B.parquet '{"length":200,"entryMode":3,"exitMode":2,"dailyLoss":0,"maxTrades":0,"ddCap":0,"payoutOn":false}' 5 15
+python grid_wf.py out/D.parquet 5 15 && python analyze_wf.py out/D.parquet
+python final_eval.py out/final
+```

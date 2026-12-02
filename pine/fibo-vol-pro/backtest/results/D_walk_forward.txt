@@ -1,0 +1,60 @@
+    tf score  test_win                                pick  train_expR  train_n  test_n  test_expR  test_sumR pos_syms
+0    5  expR         2   200 / 10 / both / TP3 / bos+htf1d       0.235      213     119      0.147       17.5     5/10
+1    5  expR         3  200 / 10 / both / TP2 / struct_bos       0.181      444     272     -0.002       -0.5     6/10
+2    5  expR         4   250 / 10 / both / TP2 / bos+htf1d       0.149      162      88     -0.037       -3.3     5/10
+3    5  expR         5    200 / 5 / both / TP3 / bos+htf1d       0.153      316     160      0.135       21.6     5/10
+4    5     t         2  200 / 10 / both / TP2 / struct_bos       0.171      430     210      0.155       32.5     6/10
+5    5     t         3  200 / 10 / both / TP2 / struct_bos       0.181      444     272     -0.002       -0.5     6/10
+6    5     t         4   200 / 10 / both / TP2 / bos+htf1d       0.121      253     132      0.142       18.7     7/10
+7    5     t         5    200 / 5 / both / TP3 / bos+htf1d       0.153      316     160      0.135       21.6     5/10
+8   15  expR         2  200 / 10 / both / TP3 / struct_bos       0.192      131      68      0.274       18.6     5/10
+9   15  expR         3       200 / 10 / both / TP3 / htf4h       0.287      186      93      0.191       17.8     6/10
+10  15  expR         4       250 / 10 / both / TP2 / htf4h       0.344      102      75      0.005        0.4     6/10
+11  15  expR         5         250 / 5 / both / TP2 / none       0.190      181     107     -0.067       -7.2     4/10
+12  15     t         2     90 / 3 / both / TP2 / bos+htf1d       0.173      360     193      0.092       17.8     6/10
+13  15     t         3       200 / 10 / both / TP1 / htf4h       0.231      186      98      0.220       21.5     7/10
+14  15     t         4        250 / 10 / both / TP2 / none       0.331      161      96     -0.053       -5.1     4/10
+15  15     t         5         200 / 5 / both / TP1 / none       0.131      312     165      0.039        6.5     5/10
+
+Walk-forward out-of-sample totals (16 months, 10 symbols):
+            n  sumR  wf_expR
+tf score                    
+5  expR   639  35.3    0.055
+   t      774  72.3    0.093
+15 expR   343  29.6    0.086
+   t      552  40.7    0.074
+
+Stability: how often each setting was chosen
+len {'200': 11, '250': 4, '90': 1}
+conf {'10': 11, '5': 4, '3': 1}
+entry {'both': 16}
+exit {'TP2': 9, 'TP3': 5, 'TP1': 2}
+filt {'bos+htf1d': 6, 'struct_bos': 4, 'htf4h': 3, 'none': 3}
+
+Full-period top 10 per tf (for reference, NOT out-of-sample):
+-- 5m
+                                         n   expR      t
+len conf entry exit       filt                          
+200 10   both  TP2        bos+htf1d    725  0.155  3.699
+                          struct_bos  1364  0.109  3.584
+               TP3        bos+htf1d    725  0.160  3.507
+               partial_BE bos+htf1d    725  0.136  3.489
+               TP3        struct_bos  1362  0.114  3.438
+               partial_BE struct_bos  1362  0.091  3.195
+               TP1        bos+htf1d    725  0.114  3.079
+    5    both  TP3        bos+htf1d    889  0.127  3.066
+               TP2        bos+htf1d    889  0.116  3.055
+               TP3        struct_bos  1660  0.090  3.009
+-- 15m
+                                        n   expR      t
+len conf entry exit       filt                         
+200 10   both  TP1        htf4h       593  0.153  3.618
+               partial_BE htf4h       584  0.146  3.309
+90  10   both  TP2        htf1d      1562  0.095  3.289
+    3    both  TP2        bos+htf1d  1098  0.113  3.259
+    10   both  TP1        htf1d      1572  0.084  3.238
+200 10   both  TP2        htf4h       593  0.149  3.193
+    3    both  TP1        htf4h       637  0.129  3.155
+90  10   both  partial_BE htf1d      1549  0.084  3.118
+200 10   both  TP3        htf4h       584  0.159  3.063
+    5    both  TP1        htf4h       635  0.125  3.055

@@ -4,8 +4,8 @@ from multiprocessing import Pool
 
 SC = {"gross (0 fees, 0 slip, 0 funding)": dict(feeMaker=0, feeTaker=0, slipTicks=0, funding=0, maxFeePct=100),
       "maker 0.02% / taker 0.05% (default)": dict(),
-      "maker-ish 0.02%/side": dict(feeMaker=0.0, feeTaker=0.02),
-      "taker, fees<=10% of risk only": dict(maxFeePct=10)}
+      "all taker 0.05%": dict(feeMaker=0.05),
+      "default fees, skip if fees > 10% of risk": dict(maxFeePct=10)}
 CFG = {"orig 90/E1/partialBE": dict(length=90, entryMode=1, exitMode=4),
        "200/both/TP2": dict(length=200, entryMode=3, exitMode=2)}
 BASE = dict(dailyLoss=0, maxTrades=0, ddCap=0, payoutOn=False)

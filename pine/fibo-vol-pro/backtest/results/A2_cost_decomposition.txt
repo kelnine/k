@@ -1,0 +1,26 @@
+                                                                     n     wr   expR
+tf cfg                  costs                                                       
+5  200/both/TP2         all taker 0.05%                           2904  0.379 -0.000
+                        default fees, skip if fees > 10% of risk  2107  0.392  0.074
+                        gross (0 fees, 0 slip, 0 funding)         3026  0.392  0.141
+                        maker 0.02% / taker 0.05% (default)       2991  0.382  0.043
+   orig 90/E1/partialBE all taker 0.05%                           6909  0.407 -0.134
+                        default fees, skip if fees > 10% of risk  2608  0.415 -0.024
+                        gross (0 fees, 0 slip, 0 funding)         8764  0.406  0.022
+                        maker 0.02% / taker 0.05% (default)       8071  0.409 -0.093
+15 200/both/TP2         all taker 0.05%                            913  0.376  0.035
+                        default fees, skip if fees > 10% of risk   860  0.379  0.072
+                        gross (0 fees, 0 slip, 0 funding)          914  0.386  0.136
+                        maker 0.02% / taker 0.05% (default)        915  0.377  0.065
+   orig 90/E1/partialBE all taker 0.05%                           2598  0.391 -0.128
+                        default fees, skip if fees > 10% of risk  1876  0.398 -0.061
+                        gross (0 fees, 0 slip, 0 funding)         2687  0.392 -0.012
+                        maker 0.02% / taker 0.05% (default)       2667  0.391 -0.093
+60 200/both/TP2         all taker 0.05%                            183  0.383  0.033
+                        default fees, skip if fees > 10% of risk   183  0.383  0.045
+                        gross (0 fees, 0 slip, 0 funding)          183  0.383  0.077
+                        maker 0.02% / taker 0.05% (default)        183  0.383  0.045
+   orig 90/E1/partialBE all taker 0.05%                            642  0.380 -0.111
+                        default fees, skip if fees > 10% of risk   632  0.377 -0.095
+                        gross (0 fees, 0 slip, 0 funding)          642  0.380 -0.044
+                        maker 0.02% / taker 0.05% (default)        642  0.380 -0.091
