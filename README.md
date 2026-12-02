@@ -31,6 +31,15 @@ fully custom canvas rendering engine, with no third-party charting library.
   - `DemoAdapter` — deterministic synthetic feed used automatically when the
     exchange is unreachable, so the app always works
 
+## TradingView indicator
+
+[`pine/pure_price_action_k.pine`](pine/pure_price_action_k.pine) is a standalone
+Pine Script v6 overlay, **Pure Price Action [K]**: a bar-by-bar price action reader
+inspired by Al Brooks (H1–H4/L1–L4 counts, Always In, wedges, major trend reversals,
+failed breakouts, breakout pullbacks, channels and ranges, key levels and sessions).
+See [`pine/README.md`](pine/README.md) for setup, display modes and which
+concepts are objective rules and which are approximations.
+
 ## Run it
 
 ```sh

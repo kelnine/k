@@ -1,0 +1,1445 @@
+//@version=6
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+//  Pure Price Action [K]
+//  A bar-by-bar price action reader inspired by Al Brooks' methodology.
+//
+//  Non-repainting contract
+//   • Every signal, count, annotation and alert is created on bar close (barstate.isconfirmed).
+//   • Entries follow Brooks' stop-entry model: a setup is evaluated on the SIGNAL BAR when it
+//     closes; the signal prints on the ENTRY BAR, the next bar that trades 1 tick beyond it.
+//   • Swing points need `right` bars to confirm. Their labels are placed back on the swing bar at
+//     confirmation time, and nothing that depends on them acts before that confirmation.
+//   • Higher-timeframe values use the previous closed HTF bar ([1] + lookahead_on), so there is
+//     no future leak.
+//
+//  What is objective (rule-based) and what is a discretionary approximation is documented in
+//  pine/README.md and in the tooltips of every signal.
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+indicator("Pure Price Action [K]", shorttitle = "PPA [K]", overlay = true, max_labels_count = 500, max_lines_count = 500, max_boxes_count = 50)
+
+// ─────────────────────────────────────────── CONSTANTS ───────────────────────────────────────────
+const string TZ = "America/New_York"
+
+// market-condition codes
+const int C_TR     = 0
+const int C_TTR    = 1
+const int C_TBULL  = 2
+const int C_BULLCH = 3
+const int C_TBEAR  = 4
+const int C_BEARCH = 5
+const int C_BULLBO = 6
+const int C_BEARBO = 7
+const int C_BC     = 8
+const int C_SC     = 9
+
+const string G_DISP = "1 · Display"
+const string G_SIG  = "2 · Signals"
+const string G_PA   = "3 · Price action annotations"
+const string G_MS   = "4 · Market structure"
+const string G_LV   = "5 · Key levels"
+const string G_SES  = "6 · Sessions (New York time)"
+const string G_HTF  = "7 · Higher timeframe"
+const string G_DASH = "8 · Dashboard"
+const string G_ALR  = "9 · Alerts"
+const string G_CAL  = "10 · Calibration"
+
+// ──────────────────────────────────────────── INPUTS ─────────────────────────────────────────────
+// 1 · Display
+modeIn    = input.string("Clean", "Display mode", options = ["Clean", "Standard", "Advanced"], group = G_DISP, tooltip = "Clean: key levels, sessions and the highest-quality signals only.\nStandard: adds market structure, bar counts, Always In flips, breakouts, sweeps, wedges, the trading-range zone, measured moves and the EMA.\nAdvanced: adds every enabled annotation (inside/outside bars, strong trend bars, follow-through, micro double tops/bottoms, climaxes, signal-bar marks) and lower-score signals (faded).\n\nThe mode is a ceiling: every feature also has its own toggle. All calculations run in every mode.")
+bullCol   = input.color(#26a69a, "Bull", group = G_DISP, inline = "col")
+bearCol   = input.color(#ef5350, "Bear", group = G_DISP, inline = "col")
+neutCol   = input.color(#9598a1, "Neutral", group = G_DISP, inline = "col")
+lblSizeIn = input.string("Tiny", "Label size", options = ["Tiny", "Small"], group = G_DISP)
+
+// 2 · Signals
+showSig   = input.bool(true, "Buy / sell signals", group = G_SIG)
+minScore  = input.int(3, "Minimum signal score", minval = 1, maxval = 5, group = G_SIG, tooltip = "Each setup scores 0-5:\n1. Context: with the Always In direction, or a reversal whose structural prerequisite is met.\n2. Good signal bar.\n3. Location: at support/resistance, the EMA, or the correct third of a trading range.\n4. Second entry: H2/L2 or later, or the second attempt to reverse.\n5. Higher-timeframe bias (EMA slope when HTF is off).\n\nSignals below this score are hidden (faded in Advanced mode) and never alert.")
+sbFilter  = input.string("Normal", "Signal-bar filter", options = ["Loose", "Normal", "Strict"], group = G_SIG, tooltip = "Signal-bar quality 0-3:\n1 = closes above its midpoint (bull) / below it (bear), or has a body in the trade direction.\n2 = body in the trade direction, close in the outer 40%, small opposite tail.\n3 = 2 plus a rejection tail of 25%+ or a close beyond the prior bar, and limited overlap with the prior bar.\nOversized bars are capped at 1.\n\nLoose: 1 for every setup. Normal: 1 with-trend, 2 for reversals. Strict: 2 with-trend, 3 for reversals.")
+cooldown  = input.int(3, "Min bars between same-side signals", minval = 0, maxval = 50, group = G_SIG)
+useH1     = input.bool(true, "H1 / L1", group = G_SIG, inline = "s1")
+useH2     = input.bool(true, "H2 / L2", group = G_SIG, inline = "s1")
+useH34    = input.bool(true, "H3-4 / L3-4", group = G_SIG, inline = "s1")
+useWedge  = input.bool(true, "Wedge", group = G_SIG, inline = "s2")
+useMTR    = input.bool(true, "MTR", group = G_SIG, inline = "s2")
+useFBO    = input.bool(true, "Failed BO", group = G_SIG, inline = "s2")
+useBOPB   = input.bool(true, "BO pullback", group = G_SIG, inline = "s2")
+showTrade = input.bool(true, "Entry / SL / TP1 / TP2 of the latest signal", group = G_SIG)
+tp1R      = input.float(1.0, "TP1 (R)", minval = 0.25, step = 0.25, group = G_SIG, inline = "tp")
+tp2R      = input.float(2.0, "TP2 (R)", minval = 0.5, step = 0.25, group = G_SIG, inline = "tp")
+tp2Mode   = input.string("R multiple", "TP2 method", options = ["R multiple", "Measured move"], group = G_SIG, tooltip = "Measured move uses the active leg1 = leg2 or trading-range projection when it lies beyond TP1; otherwise it falls back to the R multiple.")
+tradeLen  = input.int(15, "Trade level length (bars)", minval = 3, maxval = 200, group = G_SIG)
+
+// 3 · Price action annotations
+showCnt   = input.bool(true, "Bar counts H1-H4 / L1-L4", group = G_PA, tooltip = "Standard: H1, H2, L1, L2. Advanced: also H3, H4, L3, L4.")
+showCtCnt = input.bool(false, "Include counter-trend counts", group = G_PA, tooltip = "Off: H counts are shown only when not Always In Short (or inside a trading range); L counts only when not Always In Long.")
+showAI    = input.bool(true, "Always In flips (AIL / AIS)", group = G_PA)
+showWedge = input.bool(true, "Wedge pushes", group = G_PA)
+showTRz   = input.bool(true, "Trading-range zone", group = G_PA)
+showMM    = input.bool(true, "Measured-move projections", group = G_PA)
+showEma   = input.bool(true, "EMA", group = G_PA, inline = "ema")
+emaLen    = input.int(20, "", minval = 2, maxval = 500, group = G_PA, inline = "ema")
+emaCol    = input.color(#ffb74d, "", group = G_PA, inline = "ema")
+showIO    = input.bool(true, "Inside / outside bars (i, ii, ioi, o, oo)", group = G_PA)
+showTB    = input.bool(true, "Strong trend bars & follow-through", group = G_PA)
+showMic   = input.bool(true, "Micro double tops / bottoms", group = G_PA)
+showClx   = input.bool(true, "Climaxes & exhaustion", group = G_PA)
+showSB    = input.bool(true, "Signal-bar marks", group = G_PA)
+
+// 4 · Market structure
+showStr   = input.bool(true, "Swing labels HH / HL / LH / LL / DT / DB", group = G_MS)
+showBO    = input.bool(true, "Breakouts of swing points", group = G_MS)
+showSwp   = input.bool(true, "Liquidity sweeps", group = G_MS)
+swL       = input.int(5, "Major swing: left", minval = 1, maxval = 30, group = G_MS, inline = "sw")
+swR       = input.int(3, "right", minval = 1, maxval = 30, group = G_MS, inline = "sw", tooltip = "A major swing high/low needs `left` bars before it and `right` bars after it. It is only known `right` bars later; its label is drawn back on the swing bar at that moment.")
+mnLen     = input.int(2, "Minor swing (wedge pushes)", minval = 1, maxval = 10, group = G_MS)
+
+// 5 · Key levels
+dayMode   = input.string("Exchange", "Day / week boundary", options = ["Exchange", "18:00 New York", "00:00 New York"], group = G_LV, tooltip = "Exchange: the symbol's own daily and weekly bars (CME futures 18:00 NY, crypto 00:00 UTC, stocks the regular session), requested with no lookahead, so it works with a short chart history.\n18:00 / 00:00 New York: days and weeks are built from the chart's own bars, so enough history must be loaded.")
+lvOffset  = input.int(5, "Label offset (bars)", minval = 0, maxval = 100, group = G_LV)
+lvPrice   = input.bool(false, "Show prices on level labels", group = G_LV)
+mergeK    = input.float(0.15, "Merge labels within (x avg bar)", minval = 0.0, step = 0.05, group = G_LV, tooltip = "Levels closer than this share one label (e.g. 'PDH · Asia H').")
+lvPD      = input.bool(true, "Prev day H/L", group = G_LV, inline = "pd")
+colPD     = input.color(#d1d4dc, "", group = G_LV, inline = "pd")
+stPD      = input.string("Solid", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "pd")
+lvPW      = input.bool(true, "Prev week H/L", group = G_LV, inline = "pw")
+colPW     = input.color(#b39ddb, "", group = G_LV, inline = "pw")
+stPW      = input.string("Solid", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "pw")
+lvDO      = input.bool(false, "Daily open", group = G_LV, inline = "do")
+colDO     = input.color(#90a4ae, "", group = G_LV, inline = "do")
+stDO      = input.string("Dashed", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "do")
+lvWO      = input.bool(false, "Weekly open", group = G_LV, inline = "wo")
+colWO     = input.color(#9575cd, "", group = G_LV, inline = "wo")
+stWO      = input.string("Dashed", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "wo")
+lvAs      = input.bool(true, "Asia H/L", group = G_LV, inline = "as")
+colAs     = input.color(#4dd0e1, "", group = G_LV, inline = "as")
+stAs      = input.string("Dotted", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "as")
+lvLo      = input.bool(true, "London H/L", group = G_LV, inline = "lo")
+colLo     = input.color(#64b5f6, "", group = G_LV, inline = "lo")
+stLo      = input.string("Dotted", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "lo")
+lvNy      = input.bool(false, "New York H/L", group = G_LV, inline = "ny")
+colNy     = input.color(#ffb74d, "", group = G_LV, inline = "ny")
+stNy      = input.string("Dotted", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "ny")
+lvMid     = input.bool(true, "Midnight open", group = G_LV, inline = "mo")
+colMid    = input.color(#f48fb1, "", group = G_LV, inline = "mo")
+stMid     = input.string("Dashed", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "mo")
+lv930     = input.bool(true, "09:30 open", group = G_LV, inline = "o9")
+col930    = input.color(#fff59d, "", group = G_LV, inline = "o9")
+st930     = input.string("Dashed", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "o9")
+lv18      = input.bool(false, "18:00 open", group = G_LV, inline = "o18")
+col18     = input.color(#bcaaa4, "", group = G_LV, inline = "o18")
+st18      = input.string("Dashed", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "o18")
+lvSR      = input.bool(false, "Swing S/R", group = G_LV, inline = "sr")
+colSR     = input.color(#787b86, "", group = G_LV, inline = "sr")
+stSR      = input.string("Dotted", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "sr")
+srCount   = input.int(2, "", minval = 1, maxval = 5, group = G_LV, inline = "sr", tooltip = "Unbroken major swing highs (R) and lows (S) per side. A level is removed once a bar closes through it.")
+lvOR15    = input.bool(false, "15m opening range", group = G_LV, inline = "or15")
+colOR15   = input.color(#81c784, "", group = G_LV, inline = "or15")
+stOR15    = input.string("Dashed", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "or15")
+or15Ses   = input.session("0930-0945", "15m OR window", group = G_LV)
+lvOR60    = input.bool(false, "1h opening range", group = G_LV, inline = "or60")
+colOR60   = input.color(#4db6ac, "", group = G_LV, inline = "or60")
+stOR60    = input.string("Dashed", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "or60")
+or60Ses   = input.session("0930-1030", "1h OR window", group = G_LV)
+
+// 6 · Sessions
+sesAsOn   = input.bool(true, "Asia", group = G_SES, inline = "sa")
+sesAs     = input.session("2000-0000", "", group = G_SES, inline = "sa")
+sesAsC    = input.color(#4dd0e1, "", group = G_SES, inline = "sa")
+sesLoOn   = input.bool(true, "London", group = G_SES, inline = "sl")
+sesLo     = input.session("0200-0500", "", group = G_SES, inline = "sl")
+sesLoC    = input.color(#64b5f6, "", group = G_SES, inline = "sl")
+sesNaOn   = input.bool(true, "NY AM", group = G_SES, inline = "na")
+sesNa     = input.session("0930-1200", "", group = G_SES, inline = "na")
+sesNaC    = input.color(#ffb74d, "", group = G_SES, inline = "na")
+sesNpOn   = input.bool(true, "NY PM", group = G_SES, inline = "np")
+sesNp     = input.session("1330-1600", "", group = G_SES, inline = "np")
+sesNpC    = input.color(#ff8a65, "", group = G_SES, inline = "np")
+shadeT    = input.int(93, "Shading transparency", minval = 50, maxval = 100, group = G_SES, tooltip = "Session times are New York time (America/New_York); daylight saving is handled automatically. The toggles above control shading only. Session high/low levels are set in Key levels, and New York H/L spans NY AM start to NY PM end.")
+
+// 7 · Higher timeframe
+useHtf    = input.bool(false, "Use HTF confirmation", group = G_HTF, tooltip = "HTF bias = the previous closed HTF bar's close against its EMA (same length as the chart EMA), plus the EMA's direction. When on, HTF agreement is score point 5 (otherwise the chart EMA slope is used). It is ignored when the HTF is not higher than the chart timeframe.")
+htfTf     = input.timeframe("60", "HTF timeframe", group = G_HTF)
+htfReq    = input.bool(false, "Block signals against HTF bias", group = G_HTF)
+
+// 8 · Dashboard
+showDash  = input.bool(true, "Show dashboard", group = G_DASH)
+dashPos   = input.string("Top Right", "Position", options = ["Top Right", "Top Left", "Middle Right", "Bottom Right", "Bottom Left"], group = G_DASH)
+dashSz    = input.string("Tiny", "Text size", options = ["Tiny", "Small", "Normal"], group = G_DASH)
+
+// 9 · Alerts
+alSig     = input.bool(true, "Signals", group = G_ALR, inline = "a1")
+alSet     = input.bool(false, "Pending setups", group = G_ALR, inline = "a1", tooltip = "For these toggles, create ONE alert with the condition 'Any alert() function call'. The individual alert conditions in the alert dialog work independently of these toggles.")
+alAI      = input.bool(true, "Always In flips", group = G_ALR, inline = "a2")
+alBO      = input.bool(false, "Swing breakouts", group = G_ALR, inline = "a2")
+alSwp     = input.bool(false, "Sweeps", group = G_ALR, inline = "a3")
+alClx     = input.bool(false, "Climaxes", group = G_ALR, inline = "a3")
+
+// 10 · Calibration
+avgLen    = input.int(20, "Average bar length", minval = 5, maxval = 200, group = G_CAL)
+ctxLen    = input.int(20, "Context window (bars)", minval = 8, maxval = 200, group = G_CAL)
+erTight   = input.float(0.45, "Tight channel: efficiency >=", minval = 0.1, maxval = 1.0, step = 0.05, group = G_CAL, tooltip = "Efficiency = |net move| / path length over the context window. 1 = straight line, 0 = no progress.")
+erRange   = input.float(0.20, "Trading range: efficiency <", minval = 0.05, maxval = 0.6, step = 0.05, group = G_CAL)
+strongBd  = input.float(0.55, "Strong trend bar: min body %", minval = 0.3, maxval = 0.95, step = 0.05, group = G_CAL)
+bigBarK   = input.float(2.0, "Oversized signal bar (x avg bar)", minval = 1.0, step = 0.1, group = G_CAL)
+climaxK   = input.float(2.2, "Climax bar (x avg bar)", minval = 1.2, step = 0.1, group = G_CAL)
+eqTolK    = input.float(0.08, "Micro DT/DB tolerance (x avg bar)", minval = 0.0, step = 0.01, group = G_CAL)
+fbBars    = input.int(3, "Failed-breakout window (bars)", minval = 1, maxval = 10, group = G_CAL)
+bopbBars  = input.int(12, "Breakout-pullback window (bars)", minval = 3, maxval = 50, group = G_CAL)
+mtrBars   = input.int(60, "MTR test window (bars)", minval = 10, maxval = 300, group = G_CAL)
+wedgeBars = input.int(60, "Wedge max span (bars)", minval = 10, maxval = 300, group = G_CAL)
+
+// ─────────────────────────────────────────── SETTINGS ────────────────────────────────────────────
+modeLvl  = modeIn == "Advanced" ? 2 : modeIn == "Standard" ? 1 : 0
+lblSz    = lblSizeIn == "Small" ? size.small : size.tiny
+cf       = barstate.isconfirmed
+tick     = syminfo.mintick
+intraday = timeframe.isintraday
+tfSec    = timeframe.in_seconds()
+tfMin    = tfSec / 60.0
+noCol    = color.new(color.black, 100)
+needWT   = sbFilter == "Strict" ? 2 : 1
+needRV   = sbFilter == "Loose" ? 1 : sbFilter == "Normal" ? 2 : 3
+
+// ───────────────────────────────────────── TYPES / HELPERS ───────────────────────────────────────
+type SessLv
+    float hi       = na
+    float lo       = na
+    int   hiBar    = na
+    int   loBar    = na
+    int   startBar = na
+    bool  active   = false
+    bool  done     = false
+
+type Lvl
+    float  price
+    int    x1
+    string name
+    string full
+    color  col
+    string lstyle
+
+type MMove
+    float tgt    = na
+    int   origin = na
+    line  ln     = na
+    label lb     = na
+    bool  hit    = false
+
+// feature visibility: own toggle AND display mode high enough
+f_vis(bool t, int lvl) =>
+    t and modeLvl >= lvl
+
+f_style(string s) =>
+    s == "Dashed" ? line.style_dashed : s == "Dotted" ? line.style_dotted : line.style_solid
+
+f_px(float p) =>
+    str.tostring(p, format.mintick)
+
+f_mk(int v) =>
+    v >= 1 ? "✓" : "✗"
+
+f_cat(string a, string b) =>
+    a == "" ? b : a + "\n" + b
+
+f_sbTxt(int q) =>
+    q >= 3 ? "strong (3/3)" : q == 2 ? "good (2/3)" : q == 1 ? "acceptable (1/3)" : "weak (0/3)"
+
+f_keepLbl(array<label> arr, label lb, int cap) =>
+    arr.push(lb)
+    if arr.size() > cap
+        label.delete(arr.shift())
+
+f_keepLn(array<line> arr, line ln, int cap) =>
+    arr.push(ln)
+    if arr.size() > cap
+        line.delete(arr.shift())
+
+f_keepBox(array<box> arr, box bx, int cap) =>
+    arr.push(bx)
+    if arr.size() > cap
+        box.delete(arr.shift())
+
+f_addLv(array<float> p, array<string> n, float v, string nm) =>
+    if not na(v)
+        p.push(v)
+        n.push(nm)
+
+f_reg(array<Lvl> reg, bool show, float p, int x1, string nm, string full, color c, string st) =>
+    if show and not na(p)
+        reg.push(Lvl.new(p, na(x1) ? bar_index - 1 : x1, nm, full, c, st))
+
+f_condTxt(int c) =>
+    switch c
+        C_TR     => "Trading range"
+        C_TTR    => "Tight trading range"
+        C_TBULL  => "Tight bull channel"
+        C_BULLCH => "Broad bull channel"
+        C_TBEAR  => "Tight bear channel"
+        C_BEARCH => "Broad bear channel"
+        C_BULLBO => "Bull breakout"
+        C_BEARBO => "Bear breakout"
+        C_BC     => "Buy climax"
+        C_SC     => "Sell climax"
+        => "-"
+
+// track the high / low of a recurring time window
+method track(SessLv s, bool inS) =>
+    if inS and not s.active
+        s.hi       := high
+        s.lo       := low
+        s.hiBar    := bar_index
+        s.loBar    := bar_index
+        s.startBar := bar_index
+        s.active   := true
+        s.done     := false
+    else if inS
+        if high > s.hi
+            s.hi    := high
+            s.hiBar := bar_index
+        if low < s.lo
+            s.lo    := low
+            s.loBar := bar_index
+    else if s.active
+        s.active := false
+        s.done   := true
+    s
+
+// (re)set a measured-move projection; the drawing is optional, the value is always kept
+method setTarget(MMove m, float tgt, int origin, color c, string tip, bool show) =>
+    m.tgt    := tgt
+    m.origin := origin
+    m.hit    := false
+    line.delete(m.ln)
+    label.delete(m.lb)
+    m.ln := na
+    m.lb := na
+    if show
+        m.ln := line.new(origin, tgt, bar_index + 15, tgt, color = color.new(c, 35), style = line.style_dotted, width = 1)
+        m.lb := label.new(bar_index + 15, tgt, "MM", style = label.style_label_left, color = noCol, textcolor = color.new(c, 15), size = lblSz, tooltip = tip)
+    m
+
+method checkHit(MMove m, bool reached) =>
+    if not m.hit and not na(m.tgt) and reached
+        m.hit := true
+        if not na(m.ln)
+            m.ln.set_x2(bar_index)
+            m.lb.set_x(bar_index)
+            m.lb.set_text("MM ✓")
+    m
+
+// ─────────────────────────────────────────── BAR ANATOMY ─────────────────────────────────────────
+rng      = high - low
+bodySz   = math.abs(close - open)
+avgR     = math.max(nz(ta.sma(rng, avgLen), rng), tick)
+bodyPct  = rng > 0 ? bodySz / rng : 0.0
+clsPos   = rng > 0 ? (close - low) / rng : 0.5
+upTail   = rng > 0 ? (high - math.max(open, close)) / rng : 0.0
+dnTail   = rng > 0 ? (math.min(open, close) - low) / rng : 0.0
+bullBar  = close > open
+bearBar  = close < open
+ema20    = ta.ema(close, emaLen)
+prevHi   = nz(high[1], high)
+prevLo   = nz(low[1], low)
+prevCl   = nz(close[1], close)
+ovlPrev  = rng > 0 ? math.max(0.0, math.min(high, prevHi) - math.max(low, prevLo)) / rng : 1.0
+
+// strong trend bars and follow-through
+strongBull = bullBar and bodyPct >= strongBd and clsPos >= 0.70 and rng >= 0.8 * avgR
+strongBear = bearBar and bodyPct >= strongBd and clsPos <= 0.30 and rng >= 0.8 * avgR
+bullFT     = strongBull[1] and bullBar and close >= prevCl
+bearFT     = strongBear[1] and bearBar and close <= prevCl
+
+// inside / outside bars
+insideB  = bar_index > 0 and high <= prevHi and low >= prevLo
+outsideB = bar_index > 0 and high > prevHi and low < prevLo
+iiB      = insideB and insideB[1]
+ioiB     = insideB and outsideB[1] and insideB[2]
+ooB      = outsideB and outsideB[1]
+
+// context window
+netMove  = close - nz(close[ctxLen], close)
+pathLen  = nz(math.sum(math.abs(close - prevCl), ctxLen))
+effRatio = pathLen > 0 ? math.abs(netMove) / pathLen : 0.0
+pctAbove = nz(math.sum(low > ema20 ? 1.0 : 0.0, ctxLen)) / ctxLen
+pctBelow = nz(math.sum(high < ema20 ? 1.0 : 0.0, ctxLen)) / ctxLen
+emaSlope = (ema20 - nz(ema20[5], ema20)) / avgR
+ovlAvg   = nz(ta.sma(ovlPrev, ctxLen), 0.5)
+rangeHi  = ta.highest(high, ctxLen)
+rangeLo  = ta.lowest(low, ctxLen)
+hh3      = ta.highest(high, 3)
+ll3      = ta.lowest(low, 3)
+hh10     = ta.highest(high, 10)
+ll10     = ta.lowest(low, 10)
+hh5p2    = nz(ta.highest(high, 5)[2], high)
+ll5p2    = nz(ta.lowest(low, 5)[2], low)
+hhFb     = ta.highest(high, fbBars)
+llFb     = ta.lowest(low, fbBars)
+cBack    = nz(close[fbBars], close)
+eqTol    = math.max(2 * tick, eqTolK * avgR)
+swTol    = math.max(2 * tick, 0.20 * avgR)
+
+// micro double tops / bottoms (consecutive bars with ~equal extremes at a 10-bar extreme)
+microDT = bar_index > 0 and math.abs(high - prevHi) <= eqTol and math.max(high, prevHi) >= hh10 and clsPos < 0.5
+microDB = bar_index > 0 and math.abs(low - prevLo) <= eqTol and math.min(low, prevLo) <= ll10 and clsPos > 0.5
+
+// climaxes (oversized trend bars far from the EMA, or 3 strong trend bars stretched from it)
+bull3      = strongBull and strongBull[1] and strongBull[2]
+bear3      = strongBear and strongBear[1] and strongBear[2]
+buyClimax  = strongBull and ((rng >= climaxK * avgR and close - ema20 >= 1.5 * avgR) or (bull3 and close - ema20 >= 2.5 * avgR))
+sellClimax = strongBear and ((rng >= climaxK * avgR and ema20 - close >= 1.5 * avgR) or (bear3 and ema20 - close >= 2.5 * avgR))
+bcBars     = nz(ta.barssince(buyClimax), 999)
+scBars     = nz(ta.barssince(sellClimax), 999)
+bcMid      = ta.valuewhen(buyClimax, hl2, 0)
+scMid      = ta.valuewhen(sellClimax, hl2, 0)
+buyExh     = bcBars >= 1 and bcBars <= 3 and strongBear and close < bcMid
+sellExh    = scBars >= 1 and scBars <= 3 and strongBull and close > scMid
+
+// ───────────────────────────────────────── SWING STRUCTURE ───────────────────────────────────────
+ph  = ta.pivothigh(high, swL, swR)
+pl  = ta.pivotlow(low, swL, swR)
+mph = ta.pivothigh(high, mnLen, mnLen)
+mpl = ta.pivotlow(low, mnLen, mnLen)
+hhR = ta.highest(high, swR)
+llR = ta.lowest(low, swR)
+
+var float  sh1         = na
+var float  sh0         = na
+var int    sh1Bar      = na
+var float  sl1         = na
+var float  sl0         = na
+var int    sl1Bar      = na
+var bool   shBroken    = false
+var bool   slBroken    = false
+var float  lowSinceSH  = na
+var float  highSinceSL = na
+var string hiTag       = "-"
+var string loTag       = "-"
+var int    structDir   = 0
+
+var array<label> lblStruct = array.new<label>()
+var array<label> lblSig    = array.new<label>()
+var array<label> lblAnn    = array.new<label>()
+var array<label> lblBO     = array.new<label>()
+var array<line>  lnBO      = array.new<line>()
+var array<line>  lnWedgeUp = array.new<line>()
+var array<line>  lnWedgeDn = array.new<line>()
+var array<box>   bxTR      = array.new<box>()
+
+var MMove mmUp = MMove.new()
+var MMove mmDn = MMove.new()
+vMM = f_vis(showMM, 1)
+
+newPH = not na(ph)
+newPL = not na(pl)
+
+if newPH
+    string tag = na(sh1) ? "SH" : ph > sh1 + swTol ? "HH" : ph < sh1 - swTol ? "LH" : "DT"
+    // leg1 = leg2 projection down: prior swing high -> swing low, then this lower high
+    if cf and not na(sh1) and not na(sl1) and sh1Bar < sl1Bar and ph < sh1
+        mmDn.setTarget(ph - (sh1 - sl1), bar_index - swR, bearCol, "Measured move: leg 2 = leg 1 (" + f_px(sh1 - sl1) + ") projected from the lower high", vMM)
+    sh0        := sh1
+    sh1        := ph
+    sh1Bar     := bar_index - swR
+    shBroken   := false
+    lowSinceSH := llR
+    hiTag      := tag
+    if cf and f_vis(showStr, 1)
+        f_keepLbl(lblStruct, label.new(bar_index - swR, ph, tag, style = label.style_label_down, color = noCol, textcolor = color.new(neutCol, 10), size = lblSz, tooltip = "Major swing high: " + tag + " (confirmed " + str.tostring(swR) + " bars later)"), 60)
+else
+    lowSinceSH := na(lowSinceSH) ? low : math.min(lowSinceSH, low)
+
+if newPL
+    string tag = na(sl1) ? "SL" : pl < sl1 - swTol ? "LL" : pl > sl1 + swTol ? "HL" : "DB"
+    // leg1 = leg2 projection up: prior swing low -> swing high, then this higher low
+    if cf and not na(sl1) and not na(sh1) and sl1Bar < sh1Bar and pl > sl1
+        mmUp.setTarget(pl + (sh1 - sl1), bar_index - swR, bullCol, "Measured move: leg 2 = leg 1 (" + f_px(sh1 - sl1) + ") projected from the higher low", vMM)
+    sl0         := sl1
+    sl1         := pl
+    sl1Bar      := bar_index - swR
+    slBroken    := false
+    highSinceSL := hhR
+    loTag       := tag
+    if cf and f_vis(showStr, 1)
+        f_keepLbl(lblStruct, label.new(bar_index - swR, pl, tag, style = label.style_label_up, color = noCol, textcolor = color.new(neutCol, 10), size = lblSz, tooltip = "Major swing low: " + tag + " (confirmed " + str.tostring(swR) + " bars later)"), 60)
+else
+    highSinceSL := na(highSinceSL) ? high : math.max(highSinceSL, high)
+
+// breakouts of swing points (close beyond, first time only)
+int prevStruct = structDir
+bullBreak = not na(sh1) and not shBroken and close > sh1
+bearBreak = not na(sl1) and not slBroken and close < sl1
+if bullBreak
+    shBroken  := true
+    structDir := 1
+    if cf and f_vis(showBO, 1)
+        f_keepLn(lnBO, line.new(math.max(sh1Bar, bar_index - 4900), sh1, bar_index, sh1, color = color.new(bullCol, 45), style = line.style_dashed, width = 1), 40)
+        f_keepLbl(lblBO, label.new(int(math.round((math.max(sh1Bar, bar_index - 4900) + bar_index) / 2)), sh1, "BO", style = label.style_label_down, color = noCol, textcolor = color.new(bullCol, 20), size = lblSz, tooltip = prevStruct == -1 ? "Breakout above the last lower high: first break against the bear structure (possible reversal)" : "Breakout above the last swing high"), 40)
+if bearBreak
+    slBroken  := true
+    structDir := -1
+    if cf and f_vis(showBO, 1)
+        f_keepLn(lnBO, line.new(math.max(sl1Bar, bar_index - 4900), sl1, bar_index, sl1, color = color.new(bearCol, 45), style = line.style_dashed, width = 1), 40)
+        f_keepLbl(lblBO, label.new(int(math.round((math.max(sl1Bar, bar_index - 4900) + bar_index) / 2)), sl1, "BO", style = label.style_label_up, color = noCol, textcolor = color.new(bearCol, 20), size = lblSz, tooltip = prevStruct == 1 ? "Breakout below the last higher low: first break against the bull structure (possible reversal)" : "Breakout below the last swing low"), 40)
+
+// unbroken swing levels (significant support / resistance)
+var array<float> srHP = array.new<float>()
+var array<int>   srHB = array.new<int>()
+var array<float> srLP = array.new<float>()
+var array<int>   srLB = array.new<int>()
+if newPH
+    srHP.unshift(ph)
+    srHB.unshift(bar_index - swR)
+    if srHP.size() > 10
+        srHP.pop()
+        srHB.pop()
+if newPL
+    srLP.unshift(pl)
+    srLB.unshift(bar_index - swR)
+    if srLP.size() > 10
+        srLP.pop()
+        srLB.pop()
+if srHP.size() > 0
+    for i = srHP.size() - 1 to 0
+        if close > srHP.get(i)
+            srHP.remove(i)
+            srHB.remove(i)
+if srLP.size() > 0
+    for i = srLP.size() - 1 to 0
+        if close < srLP.get(i)
+            srLP.remove(i)
+            srLB.remove(i)
+
+// ─────────────────────────────────── SESSIONS · DAYS · TIME OPENS ────────────────────────────────
+f_inSess(string s) =>
+    intraday and not na(time(timeframe.period, s, TZ))
+
+inAs   = f_inSess(sesAs)
+inLo   = f_inSess(sesLo)
+inNa   = f_inSess(sesNa)
+inNp   = f_inSess(sesNp)
+inNy   = f_inSess(str.substring(sesNa, 0, 4) + "-" + str.substring(sesNp, 5, 9))
+or15Ok = intraday and tfSec <= 900
+or60Ok = intraday and tfSec <= 3600
+inO15  = or15Ok and f_inSess(or15Ses)
+inO60  = or60Ok and f_inSess(or60Ses)
+
+var SessLv sAs  = SessLv.new()
+var SessLv sLo  = SessLv.new()
+var SessLv sNy  = SessLv.new()
+var SessLv sO15 = SessLv.new()
+var SessLv sO60 = SessLv.new()
+sAs.track(inAs)
+sLo.track(inLo)
+sNy.track(inNy)
+sO15.track(inO15)
+sO60.track(inO60)
+
+// time-of-day opens (exact when the chart timeframe divides the time; otherwise the first bar after it)
+nyMod   = hour(time, TZ) * 60 + minute(time, TZ)
+prevMod = nz(nyMod[1], -1)
+f_tEvt(int tgt) =>
+    intraday and nyMod >= tgt and (prevMod < tgt or prevMod > nyMod) and nyMod - tgt <= math.max(tfMin, 1.0)
+
+var float oMid     = na
+var int   oMidBar  = na
+var float o930     = na
+var int   o930Bar  = na
+var float o1800    = na
+var int   o1800Bar = na
+if f_tEvt(0)
+    oMid    := open
+    oMidBar := bar_index
+if f_tEvt(570)
+    o930    := open
+    o930Bar := bar_index
+if f_tEvt(1080)
+    o1800    := open
+    o1800Bar := bar_index
+
+// trading day / week
+shiftMs  = dayMode == "18:00 New York" ? 6 * 3600000 : 0
+tdT      = time + shiftMs
+dayKey   = year(tdT, TZ) * 10000 + month(tdT, TZ) * 100 + dayofmonth(tdT, TZ)
+dowAdj   = (dayofweek(tdT, TZ) + 5) % 7
+tcD      = timeframe.change("1D")
+tcW      = timeframe.change("1W")
+newDayNY = dayKey != nz(dayKey[1], -1)
+newWkNY  = newDayNY and dowAdj < nz(dowAdj[1], 7)
+useSec   = dayMode == "Exchange"
+newDay   = useSec ? tcD : newDayNY
+newWeek  = useSec ? tcW : newWkNY
+
+var float dHi    = na
+var float dLo    = na
+var float pdHc   = na
+var float pdLc   = na
+var float dOpen  = na
+var int   dStart = na
+var float wHi    = na
+var float wLo    = na
+var float pwHc   = na
+var float pwLc   = na
+var float wOpen  = na
+var int   wStart = na
+if newDay
+    pdHc   := dHi
+    pdLc   := dLo
+    dHi    := high
+    dLo    := low
+    dOpen  := open
+    dStart := bar_index
+else
+    dHi := math.max(nz(dHi, high), high)
+    dLo := math.min(nz(dLo, low), low)
+if newWeek
+    pwHc   := wHi
+    pwLc   := wLo
+    wHi    := high
+    wLo    := low
+    wOpen  := open
+    wStart := bar_index
+else
+    wHi := math.max(nz(wHi, high), high)
+    wLo := math.min(nz(wLo, low), low)
+
+reqD = intraday ? "1D" : timeframe.period
+reqW = intraday ? "1W" : timeframe.period
+[sPdH, sPdL] = request.security(syminfo.tickerid, reqD, [high[1], low[1]], lookahead = barmerge.lookahead_on)
+[sPwH, sPwL] = request.security(syminfo.tickerid, reqW, [high[1], low[1]], lookahead = barmerge.lookahead_on)
+pdH = useSec ? sPdH : pdHc
+pdL = useSec ? sPdL : pdLc
+pwH = useSec ? sPwH : pwHc
+pwL = useSec ? sPwL : pwLc
+
+// ────────────────────────────────────────── TRADING RANGE ────────────────────────────────────────
+condTRraw = bar_index >= ctxLen and effRatio < erRange and math.abs(emaSlope) < 0.75
+isTTR     = condTRraw and ovlAvg >= 0.55 and rangeHi - rangeLo <= 5.0 * avgR
+
+var bool  inTR    = false
+var float trHi    = na
+var float trLo    = na
+var int   trStart = na
+var int   trEnd   = -100000
+var box   trBox   = na
+bool trBoUp = false
+bool trBoDn = false
+if inTR
+    if close > trHi
+        trBoUp := true
+    else if close < trLo
+        trBoDn := true
+    if cf and not na(trBox)
+        trBox.set_right(bar_index)
+    if trBoUp or trBoDn
+        inTR  := false
+        trEnd := bar_index
+else if condTRraw and bar_index - trEnd > ctxLen / 2
+    inTR    := true
+    trHi    := rangeHi
+    trLo    := rangeLo
+    trStart := bar_index - ctxLen + 1
+    trBox   := na
+    if cf and f_vis(showTRz, 1)
+        trBox := box.new(trStart, trHi, bar_index, trLo, border_color = color.new(neutCol, 75), border_width = 1, border_style = line.style_dotted, bgcolor = color.new(neutCol, 94))
+        f_keepBox(bxTR, trBox, 3)
+if cf and trBoUp
+    mmUp.setTarget(trHi + (trHi - trLo), bar_index, bullCol, "Measured move: trading-range height (" + f_px(trHi - trLo) + ") added to the breakout point", vMM)
+if cf and trBoDn
+    mmDn.setTarget(trLo - (trHi - trLo), bar_index, bearCol, "Measured move: trading-range height (" + f_px(trHi - trLo) + ") subtracted from the breakout point", vMM)
+
+trPos   = inTR and trHi > trLo ? (close - trLo) / (trHi - trLo) : 0.5
+topOfTR = inTR and trPos >= 0.67
+botOfTR = inTR and trPos <= 0.33
+trLvOk  = inTR or bar_index - trEnd <= 2 * bopbBars
+
+// ──────────────────────────── LEVEL INTERACTIONS: SWEEPS · TRAPS · BREAKOUTS ─────────────────────
+var array<float>  resP = array.new<float>()
+var array<string> resN = array.new<string>()
+var array<float>  supP = array.new<float>()
+var array<string> supN = array.new<string>()
+resP.clear()
+resN.clear()
+supP.clear()
+supN.clear()
+f_addLv(resP, resN, sh1, "swing high")
+f_addLv(supP, supN, sl1, "swing low")
+f_addLv(resP, resN, trLvOk ? trHi : na, "range high")
+f_addLv(supP, supN, trLvOk ? trLo : na, "range low")
+f_addLv(resP, resN, intraday ? pdH : na, "PDH")
+f_addLv(supP, supN, intraday ? pdL : na, "PDL")
+f_addLv(resP, resN, intraday ? pwH : na, "PWH")
+f_addLv(supP, supN, intraday ? pwL : na, "PWL")
+f_addLv(resP, resN, sAs.done ? sAs.hi : na, "Asia high")
+f_addLv(supP, supN, sAs.done ? sAs.lo : na, "Asia low")
+f_addLv(resP, resN, sLo.done ? sLo.hi : na, "London high")
+f_addLv(supP, supN, sLo.done ? sLo.lo : na, "London low")
+f_addLv(resP, resN, sNy.done ? sNy.hi : na, "NY high")
+f_addLv(supP, supN, sNy.done ? sNy.lo : na, "NY low")
+f_addLv(resP, resN, sO15.done ? sO15.hi : na, "15m OR high")
+f_addLv(supP, supN, sO15.done ? sO15.lo : na, "15m OR low")
+f_addLv(resP, resN, sO60.done ? sO60.hi : na, "1h OR high")
+f_addLv(supP, supN, sO60.done ? sO60.lo : na, "1h OR low")
+
+float  swpHiLv  = na
+string swpHiNm  = ""
+float  trapUpLv = na
+string trapUpNm = ""
+float  boUpNow  = na
+string boUpNmN  = ""
+bool   nearRes  = false
+if resP.size() > 0
+    for i = 0 to resP.size() - 1
+        float  r  = resP.get(i)
+        string nm = resN.get(i)
+        // sweep: wick through from below, close back below
+        if na(swpHiLv) and high > r and close < r and prevCl < r
+            swpHiLv := r
+            swpHiNm := nm
+        // trap: traded above within the window, was below before it, closes back below now
+        if na(trapUpLv) and hhFb > r and close < r and cBack < r
+            trapUpLv := r
+            trapUpNm := nm
+        // breakout: first close above
+        if close > r and prevCl <= r and (na(boUpNow) or r > boUpNow)
+            boUpNow := r
+            boUpNmN := nm
+        if math.abs(hh3 - r) <= 0.5 * avgR or (hh3 > r and close < r)
+            nearRes := true
+
+float  swpLoLv  = na
+string swpLoNm  = ""
+float  trapDnLv = na
+string trapDnNm = ""
+float  boDnNow  = na
+string boDnNmN  = ""
+bool   nearSup  = false
+if supP.size() > 0
+    for i = 0 to supP.size() - 1
+        float  s  = supP.get(i)
+        string nm = supN.get(i)
+        if na(swpLoLv) and low < s and close > s and prevCl > s
+            swpLoLv := s
+            swpLoNm := nm
+        if na(trapDnLv) and llFb < s and close > s and cBack > s
+            trapDnLv := s
+            trapDnNm := nm
+        if close < s and prevCl >= s and (na(boDnNow) or s < boDnNow)
+            boDnNow := s
+            boDnNmN := nm
+        if math.abs(ll3 - s) <= 0.5 * avgR or (ll3 < s and close > s)
+            nearSup := true
+
+// breakout-pullback tracking (strong-bodied breakout of any level, then a test of it)
+var float  boUpLv  = na
+var string boUpNm  = ""
+var int    boUpBar = na
+var float  boUpMax = na
+var bool   boUpOk  = false
+var float  boDnLv  = na
+var string boDnNm  = ""
+var int    boDnBar = na
+var float  boDnMin = na
+var bool   boDnOk  = false
+boStrUp = bullBar and bodyPct >= 0.5 and clsPos >= 0.6
+boStrDn = bearBar and bodyPct >= 0.5 and clsPos <= 0.4
+if not na(boUpNow) and boStrUp
+    boUpLv  := boUpNow
+    boUpNm  := boUpNmN
+    boUpBar := bar_index
+    boUpMax := high
+    boUpOk  := true
+else if boUpOk
+    boUpMax := math.max(boUpMax, high)
+    if close < boUpLv - 0.25 * avgR or bar_index - boUpBar > bopbBars
+        boUpOk := false
+if not na(boDnNow) and boStrDn
+    boDnLv  := boDnNow
+    boDnNm  := boDnNmN
+    boDnBar := bar_index
+    boDnMin := low
+    boDnOk  := true
+else if boDnOk
+    boDnMin := math.min(boDnMin, low)
+    if close > boDnLv + 0.25 * avgR or bar_index - boDnBar > bopbBars
+        boDnOk := false
+bopbLong  = boUpOk and bar_index - boUpBar >= 2 and boUpMax >= boUpLv + 0.5 * avgR and ll3 <= boUpLv + 0.35 * avgR and close > boUpLv
+bopbShort = boDnOk and bar_index - boDnBar >= 2 and boDnMin <= boDnLv - 0.5 * avgR and hh3 >= boDnLv - 0.35 * avgR and close < boDnLv
+
+// ─────────────────────────────────────────── ALWAYS IN ───────────────────────────────────────────
+// flips on a strong breakout with follow-through (spike), or a strong break of a swing point
+bullSpike = (strongBull and strongBull[1]) or bullFT
+bearSpike = (strongBear and strongBear[1]) or bearFT
+bigUp     = bullSpike and close - nz(low[2], low) >= 2.5 * avgR
+bigDn     = bearSpike and nz(high[2], high) - close >= 2.5 * avgR
+aiUpCond  = (close > ema20 and ((bullSpike and close > hh5p2) or (bullBreak and (strongBull or bullFT or emaSlope > 0.3)))) or (bigUp and close > hh5p2)
+aiDnCond  = (close < ema20 and ((bearSpike and close < ll5p2) or (bearBreak and (strongBear or bearFT or emaSlope < -0.3)))) or (bigDn and close < ll5p2)
+var int ai = 0
+int prevAi = ai
+if aiUpCond and not aiDnCond
+    ai := 1
+else if aiDnCond and not aiUpCond
+    ai := -1
+aiFlipUp = ai == 1 and prevAi != 1
+aiFlipDn = ai == -1 and prevAi != -1
+
+bullBOev   = (bullSpike and close > hh5p2 and close > ema20) or trBoUp or (bullBreak and strongBull)
+bearBOev   = (bearSpike and close < ll5p2 and close < ema20) or trBoDn or (bearBreak and strongBear)
+bullBOBars = nz(ta.barssince(bullBOev), 999)
+bearBOBars = nz(ta.barssince(bearBOev), 999)
+
+// ──────────────────────────────────────── MARKET CONDITION ───────────────────────────────────────
+int cond = C_BEARCH
+if bcBars <= 2
+    cond := C_BC
+else if scBars <= 2
+    cond := C_SC
+else if bullBOBars <= 2 and bullBOBars < bearBOBars
+    cond := C_BULLBO
+else if bearBOBars <= 2 and bearBOBars < bullBOBars
+    cond := C_BEARBO
+else if effRatio >= erTight and netMove > 0 and pctAbove >= 0.6
+    cond := C_TBULL
+else if effRatio >= erTight and netMove < 0 and pctBelow >= 0.6
+    cond := C_TBEAR
+else if condTRraw or inTR
+    cond := isTTR ? C_TTR : C_TR
+else if netMove > 0
+    cond := C_BULLCH
+else
+    cond := C_BEARCH
+
+// ─────────────────────────────────── BAR COUNTING (H1-H4 / L1-L4) ────────────────────────────────
+// H(n): the n-th bar in a pullback whose high goes above the prior bar's high.
+// Leg 1 starts with any lower high; later legs need a lower high AND a lower low.
+// The count resets on a new high of the move, or when a swing low breaks (bull structure lost).
+var float bHi  = na
+var int   hCnt = 0
+var bool  hArm = false
+var float bLo  = na
+var int   lCnt = 0
+var bool  lArm = false
+int hEv = 0
+int lEv = 0
+if na(bHi)
+    bHi := high
+if na(bLo)
+    bLo := low
+if hArm and high > prevHi
+    hCnt += 1
+    hEv  := hCnt
+    hArm := false
+if high > bHi
+    bHi  := high
+    hCnt := 0
+    hArm := false
+else if high < prevHi and (hCnt == 0 or low < prevLo)
+    hArm := true
+if bearBreak
+    bHi  := high
+    hCnt := 0
+    hArm := false
+if lArm and low < prevLo
+    lCnt += 1
+    lEv  := lCnt
+    lArm := false
+if low < bLo
+    bLo  := low
+    lCnt := 0
+    lArm := false
+else if low > prevLo and (lCnt == 0 or high > prevHi)
+    lArm := true
+if bullBreak
+    bLo  := low
+    lCnt := 0
+    lArm := false
+nextH = hArm ? hCnt + 1 : 0
+nextL = lArm ? lCnt + 1 : 0
+
+// ────────────────────────────────── MAJOR TREND REVERSAL STATES ──────────────────────────────────
+// 1) trend-line / structure break against the trend  2) test of the extreme  3) signal bar
+var int   mtrUpSt  = 0
+var float mtrUpExt = na
+var float mtrUpHi  = na
+var int   mtrUpBar = na
+var int   mtrDnSt  = 0
+var float mtrDnExt = na
+var float mtrDnLo  = na
+var int   mtrDnBar = na
+if bullBreak and prevStruct == -1
+    mtrUpSt  := 1
+    mtrUpExt := math.min(lowSinceSH, nz(sl1, lowSinceSH))
+    mtrUpHi  := high
+    mtrUpBar := bar_index
+else if mtrUpSt > 0
+    mtrUpHi := math.max(mtrUpHi, high)
+    float legU = mtrUpHi - mtrUpExt
+    if close < mtrUpExt - 0.25 * legU or bar_index - mtrUpBar > mtrBars
+        mtrUpSt := 0
+    else if low <= mtrUpExt + 0.4 * legU
+        mtrUpSt := 2
+if bearBreak and prevStruct == 1
+    mtrDnSt  := 1
+    mtrDnExt := math.max(highSinceSL, nz(sh1, highSinceSL))
+    mtrDnLo  := low
+    mtrDnBar := bar_index
+else if mtrDnSt > 0
+    mtrDnLo := math.min(mtrDnLo, low)
+    float legD = mtrDnExt - mtrDnLo
+    if close > mtrDnExt + 0.25 * legD or bar_index - mtrDnBar > mtrBars
+        mtrDnSt := 0
+    else if high >= mtrDnExt - 0.4 * legD
+        mtrDnSt := 2
+mtrUpZone = mtrUpSt == 2 and ll3 <= mtrUpExt + 0.4 * (mtrUpHi - mtrUpExt)
+mtrDnZone = mtrDnSt == 2 and hh3 >= mtrDnExt - 0.4 * (mtrDnExt - mtrDnLo)
+
+// ───────────────────────────────────────── WEDGES (3 PUSHES) ─────────────────────────────────────
+// A = older minor swing low, B = newer lower minor swing low, C = current push below B
+var float wA    = na
+var int   wABar = na
+var float wB    = na
+var int   wBBar = na
+var float wC    = na
+var int   wCBar = na
+if not na(mpl)
+    wA    := wB
+    wABar := wBBar
+    wB    := mpl
+    wBBar := bar_index - mnLen
+    wC    := na
+    wCBar := na
+else if not na(wB) and (na(wC) or low < wC)
+    wC    := low
+    wCBar := bar_index
+var float tA    = na
+var int   tABar = na
+var float tB    = na
+var int   tBBar = na
+var float tC    = na
+var int   tCBar = na
+if not na(mph)
+    tA    := tB
+    tABar := tBBar
+    tB    := mph
+    tBBar := bar_index - mnLen
+    tC    := na
+    tCBar := na
+else if not na(tB) and (na(tC) or high > tC)
+    tC    := high
+    tCBar := bar_index
+var int wUpUsed = -1
+var int wDnUsed = -1
+wedgeBull = not na(wA) and not na(wC) and wA > wB + eqTol and wC < wB - eqTol and wCBar >= bar_index - 1 and bar_index - wABar <= wedgeBars and wA - wC >= 2.0 * avgR and wBBar != wUpUsed
+wedgeBear = not na(tA) and not na(tC) and tA < tB - eqTol and tC > tB + eqTol and tCBar >= bar_index - 1 and bar_index - tABar <= wedgeBars and tC - tA >= 2.0 * avgR and tBBar != wDnUsed
+
+// ──────────────────────────────────────── SIGNAL-BAR QUALITY ─────────────────────────────────────
+int bullQ = (clsPos > 0.5 or bullBar) ? 1 : 0
+if bullBar and clsPos >= 0.6 and upTail <= 0.3
+    bullQ := 2
+    if (dnTail >= 0.25 or close > prevHi) and ovlPrev <= 0.75
+        bullQ := 3
+if rng > bigBarK * avgR
+    bullQ := math.min(bullQ, 1)
+if bodyPct < 0.1 and clsPos <= 0.6
+    bullQ := 0
+
+int bearQ = (clsPos < 0.5 or bearBar) ? 1 : 0
+if bearBar and clsPos <= 0.4 and dnTail <= 0.3
+    bearQ := 2
+    if (upTail >= 0.25 or close < prevLo) and ovlPrev <= 0.75
+        bearQ := 3
+if rng > bigBarK * avgR
+    bearQ := math.min(bearQ, 1)
+if bodyPct < 0.1 and clsPos >= 0.4
+    bearQ := 0
+
+// ───────────────────────────────────────────── CONTEXT ───────────────────────────────────────────
+bullCtx       = ai == 1
+bearCtx       = ai == -1
+strongBullCtx = bullCtx and (cond == C_TBULL or cond == C_BULLBO or bullBOBars <= 10)
+strongBearCtx = bearCtx and (cond == C_TBEAR or cond == C_BEARBO or bearBOBars <= 10)
+nearEmaL      = ll3 <= ema20 + 0.3 * avgR and close >= ema20 - 0.5 * avgR
+nearEmaS      = hh3 >= ema20 - 0.3 * avgR and close <= ema20 + 0.5 * avgR
+
+htfOk  = useHtf and timeframe.in_seconds(htfTf) > tfSec
+htfTfReq = timeframe.in_seconds(htfTf) > tfSec ? htfTf : timeframe.period
+[hC, hE0, hE1] = request.security(syminfo.tickerid, htfTfReq, [close[1], ta.ema(close, emaLen)[1], ta.ema(close, emaLen)[2]], lookahead = barmerge.lookahead_on)
+htfBias = htfOk ? (hC > hE0 and hE0 >= hE1 ? 1 : hC < hE0 and hE0 <= hE1 ? -1 : 0) : 0
+
+// ────────────────────────────── SETUP CANDIDATES (this bar = signal bar) ─────────────────────────
+// Long candidates, in priority order. The entry is a buy stop 1 tick above this bar's high.
+string lcName = ""
+string lcInfo = ""
+bool   lcRev  = false
+bool   lcOk   = false
+if useMTR and mtrUpZone and bullQ >= needRV
+    lcOk   := true
+    lcRev  := true
+    lcName := "MTR"
+    lcInfo := (ll3 < mtrUpExt ? "Lower-low" : "Higher-low") + " major trend reversal: bear trend line broken, then a test of the low"
+else if useFBO and not na(trapDnLv) and bullQ >= needRV and not strongBearCtx
+    lcOk   := true
+    lcRev  := true
+    lcName := "FBO"
+    lcInfo := "Failed breakout below the " + trapDnNm + " (bear trap)"
+else if useWedge and wedgeBull and bullQ >= needRV
+    lcOk   := true
+    lcRev  := true
+    lcName := "Wedge"
+    lcInfo := bullCtx ? "Wedge bull flag: three pushes down in a bull trend" : "Wedge bottom: three pushes down"
+else if useBOPB and bopbLong and bullQ >= needWT and cond != C_TTR
+    lcOk   := true
+    lcName := "BOPB"
+    lcInfo := "Breakout pullback: test of the " + boUpNm + " breakout"
+else if nextH == 1 and useH1 and strongBullCtx and bullQ >= needWT and not topOfTR and cond != C_TTR
+    lcOk   := true
+    lcName := "H1"
+    lcInfo := "High 1: first pullback in a strong bull trend (first entry)"
+else if nextH == 2 and useH2 and ((bullCtx and not topOfTR) or botOfTR) and bullQ >= needWT and cond != C_TTR and cond != C_TBEAR
+    lcOk   := true
+    lcName := "H2"
+    lcInfo := "High 2: two-legged pullback (second entry)" + (botOfTR and not bullCtx ? " at the bottom of a trading range" : "")
+else if (nextH == 3 or nextH == 4) and useH34 and bullCtx and structDir != -1 and bullQ >= needWT and not topOfTR and cond != C_TTR
+    lcOk   := true
+    lcName := "H" + str.tostring(nextH)
+    lcInfo := nextH == 3 ? "High 3: wedge bull flag (three legs down)" : "High 4: complex pullback (four legs down)"
+if lcOk and htfReq and htfOk and htfBias == -1
+    lcOk := false
+int lcCtx = 0
+int lcSb  = 0
+int lcLoc = 0
+int lcSec = 0
+int lcHtf = 0
+if lcOk
+    lcCtx := lcRev ? (lcName == "Wedge" and cond == C_TBEAR ? 0 : 1) : (bullCtx ? 1 : 0)
+    lcSb  := bullQ >= 2 ? 1 : 0
+    lcLoc := nearSup or botOfTR or (not lcRev and nearEmaL) ? 1 : 0
+    lcSec := nextH >= 2 or lcName == "MTR" ? 1 : 0
+    lcHtf := htfOk ? (htfBias == 1 ? 1 : 0) : (emaSlope > 0 ? 1 : 0)
+lcScore = lcCtx + lcSb + lcLoc + lcSec + lcHtf
+
+// Short candidates, in priority order. The entry is a sell stop 1 tick below this bar's low.
+string scName = ""
+string scInfo = ""
+bool   scRev  = false
+bool   scOk   = false
+if useMTR and mtrDnZone and bearQ >= needRV
+    scOk   := true
+    scRev  := true
+    scName := "MTR"
+    scInfo := (hh3 > mtrDnExt ? "Higher-high" : "Lower-high") + " major trend reversal: bull trend line broken, then a test of the high"
+else if useFBO and not na(trapUpLv) and bearQ >= needRV and not strongBullCtx
+    scOk   := true
+    scRev  := true
+    scName := "FBO"
+    scInfo := "Failed breakout above the " + trapUpNm + " (bull trap)"
+else if useWedge and wedgeBear and bearQ >= needRV
+    scOk   := true
+    scRev  := true
+    scName := "Wedge"
+    scInfo := bearCtx ? "Wedge bear flag: three pushes up in a bear trend" : "Wedge top: three pushes up"
+else if useBOPB and bopbShort and bearQ >= needWT and cond != C_TTR
+    scOk   := true
+    scName := "BOPB"
+    scInfo := "Breakout pullback: test of the " + boDnNm + " breakdown"
+else if nextL == 1 and useH1 and strongBearCtx and bearQ >= needWT and not botOfTR and cond != C_TTR
+    scOk   := true
+    scName := "L1"
+    scInfo := "Low 1: first rally in a strong bear trend (first entry)"
+else if nextL == 2 and useH2 and ((bearCtx and not botOfTR) or topOfTR) and bearQ >= needWT and cond != C_TTR and cond != C_TBULL
+    scOk   := true
+    scName := "L2"
+    scInfo := "Low 2: two-legged rally (second entry)" + (topOfTR and not bearCtx ? " at the top of a trading range" : "")
+else if (nextL == 3 or nextL == 4) and useH34 and bearCtx and structDir != 1 and bearQ >= needWT and not botOfTR and cond != C_TTR
+    scOk   := true
+    scName := "L" + str.tostring(nextL)
+    scInfo := nextL == 3 ? "Low 3: wedge bear flag (three legs up)" : "Low 4: complex rally (four legs up)"
+if scOk and htfReq and htfOk and htfBias == 1
+    scOk := false
+int scCtx = 0
+int scSb  = 0
+int scLoc = 0
+int scSec = 0
+int scHtf = 0
+if scOk
+    scCtx := scRev ? (scName == "Wedge" and cond == C_TBULL ? 0 : 1) : (bearCtx ? 1 : 0)
+    scSb  := bearQ >= 2 ? 1 : 0
+    scLoc := nearRes or topOfTR or (not scRev and nearEmaS) ? 1 : 0
+    scSec := nextL >= 2 or scName == "MTR" ? 1 : 0
+    scHtf := htfOk ? (htfBias == -1 ? 1 : 0) : (emaSlope < 0 ? 1 : 0)
+scScore = scCtx + scSb + scLoc + scSec + scHtf
+
+// ───────────────────────────────── TRIGGERS (this bar = entry bar) ───────────────────────────────
+longTrig  = lcOk[1] and high > prevHi
+shortTrig = scOk[1] and low < prevLo
+bothTrig  = longTrig and shortTrig            // outside bar through both stops: ambiguous, skipped
+var int lastLong  = -100000
+var int lastShort = -100000
+longAll   = longTrig and not bothTrig and bar_index - lastLong > cooldown
+shortAll  = shortTrig and not bothTrig and bar_index - lastShort > cooldown
+longSig   = longAll and lcScore[1] >= minScore
+shortSig  = shortAll and scScore[1] >= minScore
+longSigC  = longSig and cf
+shortSigC = shortSig and cf
+
+entryL = prevHi + tick
+stopL  = prevLo - tick
+riskL  = entryL - stopL
+tp1L   = entryL + tp1R * riskL
+mmOkL  = tp2Mode == "Measured move" and not na(mmUp.tgt) and not mmUp.hit and mmUp.tgt > tp1L
+tp2L   = mmOkL ? mmUp.tgt : entryL + tp2R * riskL
+entryS = prevLo - tick
+stopS  = prevHi + tick
+riskS  = stopS - entryS
+tp1S   = entryS - tp1R * riskS
+mmOkS  = tp2Mode == "Measured move" and not na(mmDn.tgt) and not mmDn.hit and mmDn.tgt < tp1S
+tp2S   = mmOkS ? mmDn.tgt : entryS - tp2R * riskS
+
+// consume one-shot reversal setups once they trigger (no repeated signals from the same structure)
+if cf and longAll
+    lastLong := longSig ? bar_index : lastLong
+    if lcName[1] == "MTR"
+        mtrUpSt := 0
+    if lcName[1] == "Wedge"
+        wUpUsed := wBBar
+if cf and shortAll
+    lastShort := shortSig ? bar_index : lastShort
+    if scName[1] == "MTR"
+        mtrDnSt := 0
+    if scName[1] == "Wedge"
+        wDnUsed := tBBar
+
+// ─────────────────────────────────────── BAR ANNOTATIONS ─────────────────────────────────────────
+string annDn    = ""
+string annDnTip = ""
+string annUp    = ""
+string annUpTip = ""
+if f_vis(showCnt, 1) and hEv >= 1 and hEv <= 4 and (hEv <= 2 or modeLvl == 2) and (showCtCnt or ai != -1 or inTR)
+    annDn    := f_cat(annDn, "H" + str.tostring(hEv))
+    annDnTip := f_cat(annDnTip, "High " + str.tostring(hEv) + ": a bar high above the prior bar's high during a pullback (attempt #" + str.tostring(hEv) + " to resume up)")
+if f_vis(showCnt, 1) and lEv >= 1 and lEv <= 4 and (lEv <= 2 or modeLvl == 2) and (showCtCnt or ai != 1 or inTR)
+    annUp    := f_cat(annUp, "L" + str.tostring(lEv))
+    annUpTip := f_cat(annUpTip, "Low " + str.tostring(lEv) + ": a bar low below the prior bar's low during a rally (attempt #" + str.tostring(lEv) + " to resume down)")
+if f_vis(showAI, 1) and aiFlipUp
+    annDn    := f_cat(annDn, "AIL")
+    annDnTip := f_cat(annDnTip, "Always In Long: a strong bull breakout with follow-through. If you had to be in the market now, long is more likely right.")
+if f_vis(showAI, 1) and aiFlipDn
+    annUp    := f_cat(annUp, "AIS")
+    annUpTip := f_cat(annUpTip, "Always In Short: a strong bear breakout with follow-through. If you had to be in the market now, short is more likely right.")
+if f_vis(showSwp, 1) and not na(swpLoLv)
+    annDn    := f_cat(annDn, "✕")
+    annDnTip := f_cat(annDnTip, "Liquidity sweep: traded below the " + swpLoNm + " (" + f_px(swpLoLv) + ") and closed back above it")
+if f_vis(showSwp, 1) and not na(swpHiLv)
+    annUp    := f_cat(annUp, "✕")
+    annUpTip := f_cat(annUpTip, "Liquidity sweep: traded above the " + swpHiNm + " (" + f_px(swpHiLv) + ") and closed back below it")
+if f_vis(showMic, 2) and microDB
+    annDn    := f_cat(annDn, "mDB")
+    annDnTip := f_cat(annDnTip, "Micro double bottom: consecutive bars with about equal lows at a 10-bar low")
+if f_vis(showMic, 2) and microDT
+    annUp    := f_cat(annUp, "mDT")
+    annUpTip := f_cat(annUpTip, "Micro double top: consecutive bars with about equal highs at a 10-bar high")
+if f_vis(showClx, 2) and sellClimax
+    annDn    := f_cat(annDn, "SC")
+    annDnTip := f_cat(annDnTip, "Sell climax: an oversized bear trend bar (or 3 strong bear bars) stretched far below the EMA. It often leads to a two-legged sideways-to-up correction.")
+if f_vis(showClx, 2) and buyClimax
+    annUp    := f_cat(annUp, "BC")
+    annUpTip := f_cat(annUpTip, "Buy climax: an oversized bull trend bar (or 3 strong bull bars) stretched far above the EMA. It often leads to a two-legged sideways-to-down correction.")
+if f_vis(showClx, 2) and sellExh
+    annDn    := f_cat(annDn, "exh")
+    annDnTip := f_cat(annDnTip, "Exhaustion: a strong bull bar reverses the recent sell climax")
+if f_vis(showClx, 2) and buyExh
+    annUp    := f_cat(annUp, "exh")
+    annUpTip := f_cat(annUpTip, "Exhaustion: a strong bear bar reverses the recent buy climax")
+
+// ───────────────────────────────────── SIGNALS & TRADE LEVELS ────────────────────────────────────
+drawL = cf and showSig and (longSig or (longAll and modeLvl == 2))
+drawS = cf and showSig and (shortSig or (shortAll and modeLvl == 2))
+
+var array<line>  trdLn = array.new<line>()
+var array<label> trdLb = array.new<label>()
+f_tradeDraw(array<line> lns, array<label> lbs, float e, float s, float t1, float t2) =>
+    for ln in lns
+        ln.delete()
+    lns.clear()
+    for lb in lbs
+        lb.delete()
+    lbs.clear()
+    int x1 = bar_index - 1
+    int x2 = bar_index + tradeLen
+    lns.push(line.new(x1, e, x2, e, color = color.new(neutCol, 10), style = line.style_solid, width = 1))
+    lns.push(line.new(x1, s, x2, s, color = color.new(bearCol, 15), style = line.style_dotted, width = 1))
+    lns.push(line.new(x1, t1, x2, t1, color = color.new(bullCol, 15), style = line.style_dotted, width = 1))
+    lns.push(line.new(x1, t2, x2, t2, color = color.new(bullCol, 15), style = line.style_dotted, width = 1))
+    lbs.push(label.new(x2, e, lvPrice ? "Entry " + f_px(e) : "Entry", style = label.style_label_left, color = noCol, textcolor = color.new(neutCol, 0), size = lblSz))
+    lbs.push(label.new(x2, s, lvPrice ? "SL " + f_px(s) : "SL", style = label.style_label_left, color = noCol, textcolor = color.new(bearCol, 0), size = lblSz))
+    lbs.push(label.new(x2, t1, lvPrice ? "TP1 " + f_px(t1) : "TP1", style = label.style_label_left, color = noCol, textcolor = color.new(bullCol, 0), size = lblSz))
+    lbs.push(label.new(x2, t2, lvPrice ? "TP2 " + f_px(t2) : "TP2", style = label.style_label_left, color = noCol, textcolor = color.new(bullCol, 0), size = lblSz))
+
+if drawL
+    string tipL = (lcRev[1] ? "REVERSAL BUY · " : "WITH-TREND BUY · ") + lcInfo[1]
+    tipL += "\nSignal bar (prior bar): " + f_sbTxt(bullQ[1])
+    tipL += "\nEntry bar: " + (strongBull ? "strong bull trend bar ✓" : bullBar ? "bull bar" : "closed weak, watch follow-through ⚠")
+    tipL += "\nEntry " + f_px(entryL) + " (buy stop 1 tick above signal bar) · Stop " + f_px(stopL)
+    tipL += "\nTP1 " + f_px(tp1L) + " · TP2 " + f_px(tp2L) + (mmOkL ? " (measured move)" : "")
+    tipL += "\nScore " + str.tostring(lcScore[1]) + "/5 · context " + f_mk(lcCtx[1]) + " · signal bar " + f_mk(lcSb[1]) + " · location " + f_mk(lcLoc[1]) + " · 2nd entry " + f_mk(lcSec[1]) + " · " + (htfOk ? "HTF " : "EMA slope ") + f_mk(lcHtf[1])
+    if annDnTip != ""
+        tipL += "\n\n" + annDnTip
+    color bgL = longSig ? bullCol : color.new(bullCol, 70)
+    f_keepLbl(lblSig, label.new(bar_index, low, lcName[1], yloc = yloc.belowbar, style = label.style_label_up, color = bgL, textcolor = longSig ? color.white : color.new(color.white, 35), size = lblSz, tooltip = tipL), 80)
+    if longSig and showTrade
+        f_tradeDraw(trdLn, trdLb, entryL, stopL, tp1L, tp2L)
+
+if drawS
+    string tipS = (scRev[1] ? "REVERSAL SELL · " : "WITH-TREND SELL · ") + scInfo[1]
+    tipS += "\nSignal bar (prior bar): " + f_sbTxt(bearQ[1])
+    tipS += "\nEntry bar: " + (strongBear ? "strong bear trend bar ✓" : bearBar ? "bear bar" : "closed weak, watch follow-through ⚠")
+    tipS += "\nEntry " + f_px(entryS) + " (sell stop 1 tick below signal bar) · Stop " + f_px(stopS)
+    tipS += "\nTP1 " + f_px(tp1S) + " · TP2 " + f_px(tp2S) + (mmOkS ? " (measured move)" : "")
+    tipS += "\nScore " + str.tostring(scScore[1]) + "/5 · context " + f_mk(scCtx[1]) + " · signal bar " + f_mk(scSb[1]) + " · location " + f_mk(scLoc[1]) + " · 2nd entry " + f_mk(scSec[1]) + " · " + (htfOk ? "HTF " : "EMA slope ") + f_mk(scHtf[1])
+    if annUpTip != ""
+        tipS += "\n\n" + annUpTip
+    color bgS = shortSig ? bearCol : color.new(bearCol, 70)
+    f_keepLbl(lblSig, label.new(bar_index, high, scName[1], yloc = yloc.abovebar, style = label.style_label_down, color = bgS, textcolor = shortSig ? color.white : color.new(color.white, 35), size = lblSz, tooltip = tipS), 80)
+    if shortSig and showTrade
+        f_tradeDraw(trdLn, trdLb, entryS, stopS, tp1S, tp2S)
+
+// one compact annotation label per side per bar (never stacked on top of a signal label)
+if cf and annDn != "" and not drawL
+    f_keepLbl(lblAnn, label.new(bar_index, low, annDn, yloc = yloc.belowbar, style = label.style_label_up, color = noCol, textcolor = bullCol, size = lblSz, tooltip = annDnTip), 150)
+if cf and annUp != "" and not drawS
+    f_keepLbl(lblAnn, label.new(bar_index, high, annUp, yloc = yloc.abovebar, style = label.style_label_down, color = noCol, textcolor = bearCol, size = lblSz, tooltip = annUpTip), 150)
+
+// wedge pushes (drawn when the wedge becomes a valid candidate; the 3rd leg follows new extremes)
+var int wUpDrawn = -1
+var int wDnDrawn = -1
+if cf and f_vis(showWedge, 1) and lcOk and lcName == "Wedge"
+    if wBBar != wUpDrawn
+        wUpDrawn := wBBar
+        f_keepLn(lnWedgeUp, line.new(wABar, wA, wBBar, wB, color = color.new(bullCol, 30), style = line.style_dotted, width = 1), 10)
+        f_keepLn(lnWedgeUp, line.new(wBBar, wB, wCBar, wC, color = color.new(bullCol, 30), style = line.style_dotted, width = 1), 10)
+    else if lnWedgeUp.size() > 0
+        lnWedgeUp.last().set_xy2(wCBar, wC)
+if cf and f_vis(showWedge, 1) and scOk and scName == "Wedge"
+    if tBBar != wDnDrawn
+        wDnDrawn := tBBar
+        f_keepLn(lnWedgeDn, line.new(tABar, tA, tBBar, tB, color = color.new(bearCol, 30), style = line.style_dotted, width = 1), 10)
+        f_keepLn(lnWedgeDn, line.new(tBBar, tB, tCBar, tC, color = color.new(bearCol, 30), style = line.style_dotted, width = 1), 10)
+    else if lnWedgeDn.size() > 0
+        lnWedgeDn.last().set_xy2(tCBar, tC)
+
+// measured-move targets reached
+if cf
+    mmUp.checkHit(high >= mmUp.tgt)
+    mmDn.checkHit(low <= mmDn.tgt)
+
+// ───────────────────────────────────── PLOTS (no label budget) ───────────────────────────────────
+vIO = f_vis(showIO, 2)
+vTB = f_vis(showTB, 2)
+vSB = f_vis(showSB, 2)
+plot(f_vis(showEma, 1) ? ema20 : na, "EMA", color = emaCol, linewidth = 1)
+plotchar(cf and vIO and insideB and not iiB and not ioiB, "Inside bar", "i", location.abovebar, color.new(neutCol, 15), size = size.tiny)
+plotchar(cf and vIO and iiB, "ii", "·", location.abovebar, color.new(neutCol, 15), text = "ii", textcolor = color.new(neutCol, 15), size = size.tiny)
+plotchar(cf and vIO and ioiB, "ioi", "·", location.abovebar, color.new(neutCol, 15), text = "ioi", textcolor = color.new(neutCol, 15), size = size.tiny)
+plotchar(cf and vIO and outsideB and not ooB, "Outside bar", "o", location.abovebar, color.new(neutCol, 15), size = size.tiny)
+plotchar(cf and vIO and ooB, "oo", "·", location.abovebar, color.new(neutCol, 15), text = "oo", textcolor = color.new(neutCol, 15), size = size.tiny)
+plotchar(cf and vTB and strongBull, "Strong bull trend bar", "•", location.belowbar, color.new(bullCol, 35), size = size.tiny)
+plotchar(cf and vTB and strongBear, "Strong bear trend bar", "•", location.abovebar, color.new(bearCol, 35), size = size.tiny)
+plotchar(cf and vTB and bullFT, "Bull follow-through", "·", location.belowbar, color.new(bullCol, 35), text = "FT", textcolor = color.new(bullCol, 25), size = size.tiny)
+plotchar(cf and vTB and bearFT, "Bear follow-through", "·", location.abovebar, color.new(bearCol, 35), text = "FT", textcolor = color.new(bearCol, 25), size = size.tiny)
+plotchar(cf and vSB and showSig and longAll, "Long signal bar", "▴", location.belowbar, color.new(bullCol, 0), offset = -1, size = size.tiny)
+plotchar(cf and vSB and showSig and shortAll, "Short signal bar", "▾", location.abovebar, color.new(bearCol, 0), offset = -1, size = size.tiny)
+
+bgcolor(sesAsOn and inAs ? color.new(sesAsC, shadeT) : na, title = "Asia session")
+bgcolor(sesLoOn and inLo ? color.new(sesLoC, shadeT) : na, title = "London session")
+bgcolor(sesNaOn and inNa ? color.new(sesNaC, shadeT) : na, title = "NY AM session")
+bgcolor(sesNpOn and inNp ? color.new(sesNpC, shadeT) : na, title = "NY PM session")
+
+// ───────────────────────────────── KEY LEVELS (redrawn on the last bar) ──────────────────────────
+var array<Lvl>   lvReg    = array.new<Lvl>()
+var array<line>  lvLines  = array.new<line>()
+var array<label> lvLabels = array.new<label>()
+
+f_lvLabel(float p, string t, string tip, color c) =>
+    label.new(bar_index + lvOffset, p, lvPrice ? t + "  " + f_px(p) : t, style = label.style_label_left, color = noCol, textcolor = c, size = lblSz, tooltip = tip)
+
+if barstate.islast
+    for ln in lvLines
+        ln.delete()
+    lvLines.clear()
+    for lb in lvLabels
+        lb.delete()
+    lvLabels.clear()
+    lvReg.clear()
+    if intraday
+        f_reg(lvReg, lvPD, pdH, dStart, "PDH", "Previous day high", colPD, stPD)
+        f_reg(lvReg, lvPD, pdL, dStart, "PDL", "Previous day low", colPD, stPD)
+        f_reg(lvReg, lvPW, pwH, wStart, "PWH", "Previous week high", colPW, stPW)
+        f_reg(lvReg, lvPW, pwL, wStart, "PWL", "Previous week low", colPW, stPW)
+        f_reg(lvReg, lvDO, dOpen, dStart, "DO", "Daily open", colDO, stDO)
+        f_reg(lvReg, lvWO, wOpen, wStart, "WO", "Weekly open", colWO, stWO)
+        f_reg(lvReg, lvAs, sAs.hi, sAs.hiBar, "Asia H", "Asia session high", colAs, stAs)
+        f_reg(lvReg, lvAs, sAs.lo, sAs.loBar, "Asia L", "Asia session low", colAs, stAs)
+        f_reg(lvReg, lvLo, sLo.hi, sLo.hiBar, "Lon H", "London session high", colLo, stLo)
+        f_reg(lvReg, lvLo, sLo.lo, sLo.loBar, "Lon L", "London session low", colLo, stLo)
+        f_reg(lvReg, lvNy, sNy.hi, sNy.hiBar, "NY H", "New York session high", colNy, stNy)
+        f_reg(lvReg, lvNy, sNy.lo, sNy.loBar, "NY L", "New York session low", colNy, stNy)
+        f_reg(lvReg, lvMid, oMid, oMidBar, "00:00", "Midnight open (New York)", colMid, stMid)
+        f_reg(lvReg, lv930, o930, o930Bar, "09:30", "09:30 open (New York)", col930, st930)
+        f_reg(lvReg, lv18, o1800, o1800Bar, "18:00", "18:00 open (New York)", col18, st18)
+        f_reg(lvReg, lvOR15 and or15Ok, sO15.hi, sO15.startBar, "OR15 H", "15-minute opening range high", colOR15, stOR15)
+        f_reg(lvReg, lvOR15 and or15Ok, sO15.lo, sO15.startBar, "OR15 L", "15-minute opening range low", colOR15, stOR15)
+        f_reg(lvReg, lvOR60 and or60Ok, sO60.hi, sO60.startBar, "OR60 H", "1-hour opening range high", colOR60, stOR60)
+        f_reg(lvReg, lvOR60 and or60Ok, sO60.lo, sO60.startBar, "OR60 L", "1-hour opening range low", colOR60, stOR60)
+    int nR = math.min(srCount, srHP.size())
+    if nR > 0
+        for i = 0 to nR - 1
+            f_reg(lvReg, lvSR, srHP.get(i), srHB.get(i), "R", "Unbroken swing high (resistance)", colSR, stSR)
+    int nS = math.min(srCount, srLP.size())
+    if nS > 0
+        for i = 0 to nS - 1
+            f_reg(lvReg, lvSR, srLP.get(i), srLB.get(i), "S", "Unbroken swing low (support)", colSR, stSR)
+    int n = lvReg.size()
+    if n > 0
+        array<float> prices = array.new<float>()
+        for item in lvReg
+            prices.push(item.price)
+        array<int> ord = prices.sort_indices(order.ascending)
+        float  mTol = mergeK * avgR
+        float  cP   = na
+        string cT   = ""
+        string cTip = ""
+        color  cC   = na
+        for j = 0 to n - 1
+            Lvl lv = lvReg.get(ord.get(j))
+            lvLines.push(line.new(math.max(lv.x1, bar_index - 4900), lv.price, bar_index + lvOffset, lv.price, color = lv.col, style = f_style(lv.lstyle), width = 1))
+            if not na(cP) and math.abs(lv.price - cP) <= mTol
+                cT   := cT + " · " + lv.name
+                cTip := cTip + "\n" + lv.full + ": " + f_px(lv.price)
+            else
+                if not na(cP)
+                    lvLabels.push(f_lvLabel(cP, cT, cTip, cC))
+                cP   := lv.price
+                cT   := lv.name
+                cTip := lv.full + ": " + f_px(lv.price)
+                cC   := lv.col
+        if not na(cP)
+            lvLabels.push(f_lvLabel(cP, cT, cTip, cC))
+
+// ─────────────────────────────────────────── DASHBOARD ───────────────────────────────────────────
+dashPosC = switch dashPos
+    "Top Left"     => position.top_left
+    "Middle Right" => position.middle_right
+    "Bottom Right" => position.bottom_right
+    "Bottom Left"  => position.bottom_left
+    => position.top_right
+dashTxt = dashSz == "Small" ? size.small : dashSz == "Normal" ? size.normal : size.tiny
+var table dash = table.new(dashPosC, 2, 5, bgcolor = color.new(#131722, 20), frame_color = color.new(neutCol, 80), frame_width = 1, border_width = 0)
+
+f_row(table t, int r, string k, string v, color c) =>
+    table.cell(t, 0, r, k, text_color = color.new(neutCol, 0), text_halign = text.align_left, text_size = dashTxt)
+    table.cell(t, 1, r, v, text_color = c, text_halign = text.align_left, text_size = dashTxt)
+
+if showDash and barstate.islast
+    // directional bias: Always In direction, qualified by the EMA and (optionally) the HTF
+    bool   rangeCond = cond == C_TR or cond == C_TTR
+    string aiTxt     = ai == 1 ? "AIL" : ai == -1 ? "AIS" : "AI unclear"
+    string biasTxt   = rangeCond ? "Neutral · " + aiTxt : ai == 1 ? (close >= ema20 ? "Bullish · AIL" : "Bullish (weak) · AIL") : ai == -1 ? (close <= ema20 ? "Bearish · AIS" : "Bearish (weak) · AIS") : "Neutral"
+    if htfOk
+        biasTxt += " · HTF " + (htfBias == 1 ? "▲" : htfBias == -1 ? "▼" : "–")
+    color biasC = rangeCond ? neutCol : ai == 1 ? bullCol : ai == -1 ? bearCol : neutCol
+
+    // market condition (+ location inside a trading range)
+    string condTxt = f_condTxt(cond)
+    if inTR
+        condTxt += " · " + str.tostring(math.round(trPos * 100)) + "% of range"
+    color condC = cond == C_TBULL or cond == C_BULLCH or cond == C_BULLBO ? bullCol : cond == C_TBEAR or cond == C_BEARCH or cond == C_BEARBO ? bearCol : neutCol
+
+    // market structure
+    string strTxt = hiTag + " · " + loTag + (structDir == 1 ? " · bull" : structDir == -1 ? " · bear" : "")
+    if mtrUpSt == 2
+        strTxt += " · testing low (MTR?)"
+    else if mtrUpSt == 1
+        strTxt += " · bear TL broken"
+    if mtrDnSt == 2
+        strTxt += " · testing high (MTR?)"
+    else if mtrDnSt == 1
+        strTxt += " · bull TL broken"
+    color strC = structDir == 1 ? bullCol : structDir == -1 ? bearCol : neutCol
+
+    // session
+    string sesTxt = inNa ? "NY AM" : inNp ? "NY PM" : inLo ? "London" : inAs ? "Asia" : inNy ? "NY lunch" : intraday ? "Off-session" : "-"
+
+    // current setup: from the last CLOSED bar (the forming bar is never used as a signal bar)
+    bool   pLok = cf ? lcOk : lcOk[1]
+    bool   pSok = cf ? scOk : scOk[1]
+    int    pLsc = cf ? lcScore : lcScore[1]
+    int    pSsc = cf ? scScore : scScore[1]
+    string pLnm = cf ? lcName : lcName[1]
+    string pSnm = cf ? scName : scName[1]
+    float  pLe  = cf ? high + tick : prevHi + tick
+    float  pSe  = cf ? low - tick : prevLo - tick
+    bool   okL  = pLok and pLsc >= minScore
+    bool   okS  = pSok and pSsc >= minScore
+    string setTxt = "No setup"
+    color  setC   = neutCol
+    if okL and (not okS or pLsc >= pSsc)
+        setTxt := "▲ " + pLnm + " · buy stop " + f_px(pLe) + " · " + str.tostring(pLsc) + "/5"
+        setC   := bullCol
+        if not cf and high > prevHi
+            setTxt := "▲ " + pLnm + " triggered " + f_px(pLe) + " (bar not closed)"
+    else if okS
+        setTxt := "▼ " + pSnm + " · sell stop " + f_px(pSe) + " · " + str.tostring(pSsc) + "/5"
+        setC   := bearCol
+        if not cf and low < prevLo
+            setTxt := "▼ " + pSnm + " triggered " + f_px(pSe) + " (bar not closed)"
+    else if cond == C_TTR
+        setTxt := "Wait · tight trading range (barbwire)"
+    else if inTR and not topOfTR and not botOfTR
+        setTxt := "Wait · middle of the range"
+    else if bullCtx and hArm
+        setTxt := "Bull pullback · watch for H" + str.tostring(math.min(hCnt + 1, 4))
+    else if bearCtx and lArm
+        setTxt := "Bear rally · watch for L" + str.tostring(math.min(lCnt + 1, 4))
+
+    f_row(dash, 0, "Bias", biasTxt, biasC)
+    f_row(dash, 1, "Condition", condTxt, condC)
+    f_row(dash, 2, "Structure", strTxt, strC)
+    f_row(dash, 3, "Session", sesTxt, color.new(neutCol, 0))
+    f_row(dash, 4, "Setup", setTxt, setC)
+
+// ──────────────────────────────────────────── ALERTS ─────────────────────────────────────────────
+alertcondition(longSigC, "PPA · Buy signal", "Pure Price Action [K]: buy signal on {{ticker}} ({{interval}}) at {{close}}")
+alertcondition(shortSigC, "PPA · Sell signal", "Pure Price Action [K]: sell signal on {{ticker}} ({{interval}}) at {{close}}")
+alertcondition(cf and aiFlipUp, "PPA · Always In Long", "Pure Price Action [K]: Always In Long on {{ticker}} ({{interval}})")
+alertcondition(cf and aiFlipDn, "PPA · Always In Short", "Pure Price Action [K]: Always In Short on {{ticker}} ({{interval}})")
+alertcondition(cf and bullBreak, "PPA · Bull breakout", "Pure Price Action [K]: close above the last swing high on {{ticker}} ({{interval}})")
+alertcondition(cf and bearBreak, "PPA · Bear breakout", "Pure Price Action [K]: close below the last swing low on {{ticker}} ({{interval}})")
+alertcondition(cf and not na(swpHiLv), "PPA · Sweep of a high", "Pure Price Action [K]: buy-side liquidity swept on {{ticker}} ({{interval}})")
+alertcondition(cf and not na(swpLoLv), "PPA · Sweep of a low", "Pure Price Action [K]: sell-side liquidity swept on {{ticker}} ({{interval}})")
+alertcondition(cf and buyClimax, "PPA · Buy climax", "Pure Price Action [K]: buy climax on {{ticker}} ({{interval}})")
+alertcondition(cf and sellClimax, "PPA · Sell climax", "Pure Price Action [K]: sell climax on {{ticker}} ({{interval}})")
+
+string tkr = syminfo.ticker + " " + timeframe.period
+if alSig and longSigC
+    alert("PPA [K] ▲ BUY " + lcName[1] + " | " + tkr + " | entry " + f_px(entryL) + " · SL " + f_px(stopL) + " · TP1 " + f_px(tp1L) + " · TP2 " + f_px(tp2L) + " | score " + str.tostring(lcScore[1]) + "/5", alert.freq_once_per_bar_close)
+if alSig and shortSigC
+    alert("PPA [K] ▼ SELL " + scName[1] + " | " + tkr + " | entry " + f_px(entryS) + " · SL " + f_px(stopS) + " · TP1 " + f_px(tp1S) + " · TP2 " + f_px(tp2S) + " | score " + str.tostring(scScore[1]) + "/5", alert.freq_once_per_bar_close)
+if alSet and cf and lcOk and lcScore >= minScore and (not lcOk[1] or lcName != lcName[1])
+    alert("PPA [K] setup ▲ " + lcName + " | " + tkr + " | buy stop above " + f_px(high) + " | score " + str.tostring(lcScore) + "/5", alert.freq_once_per_bar_close)
+if alSet and cf and scOk and scScore >= minScore and (not scOk[1] or scName != scName[1])
+    alert("PPA [K] setup ▼ " + scName + " | " + tkr + " | sell stop below " + f_px(low) + " | score " + str.tostring(scScore) + "/5", alert.freq_once_per_bar_close)
+if alAI and cf and aiFlipUp
+    alert("PPA [K] Always In Long | " + tkr, alert.freq_once_per_bar_close)
+if alAI and cf and aiFlipDn
+    alert("PPA [K] Always In Short | " + tkr, alert.freq_once_per_bar_close)
+if alBO and cf and bullBreak
+    alert("PPA [K] bull breakout above swing high " + f_px(sh1) + " | " + tkr, alert.freq_once_per_bar_close)
+if alBO and cf and bearBreak
+    alert("PPA [K] bear breakout below swing low " + f_px(sl1) + " | " + tkr, alert.freq_once_per_bar_close)
+if alSwp and cf and not na(swpHiLv)
+    alert("PPA [K] sweep of the " + swpHiNm + " " + f_px(swpHiLv) + " | " + tkr, alert.freq_once_per_bar_close)
+if alSwp and cf and not na(swpLoLv)
+    alert("PPA [K] sweep of the " + swpLoNm + " " + f_px(swpLoLv) + " | " + tkr, alert.freq_once_per_bar_close)
+if alClx and cf and buyClimax
+    alert("PPA [K] buy climax | " + tkr, alert.freq_once_per_bar_close)
+if alClx and cf and sellClimax
+    alert("PPA [K] sell climax | " + tkr, alert.freq_once_per_bar_close)
