@@ -1,0 +1,486 @@
+//@version=6
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+//  Pure Price Action [K] · Key Levels
+//  Standalone key-level map: previous day/week high-low, daily/weekly open, Asia / London /
+//  New York highs and lows, midnight / 09:30 / 18:00 opens, 15-minute and 1-hour opening ranges
+//  and the nearest unbroken swing support / resistance.
+//
+//  • Thin lines with small right-side labels; levels at the same price share one label.
+//  • Optional price-scale tags in each level's color.
+//  • Levels that price has already traded through are faded ("taken").
+//  • All times are New York time (America/New_York, daylight saving handled automatically).
+//  • Non-repainting: daily / weekly values come from the previous closed bar ([1] + lookahead_on);
+//    session values are built from closed chart bars; swing levels are used only once confirmed.
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+indicator("Pure Price Action [K] · Key Levels", shorttitle = "PPA Levels [K]", overlay = true, max_labels_count = 100, max_lines_count = 100)
+
+// ─────────────────────────────────────────── CONSTANTS ───────────────────────────────────────────
+const string TZ    = "America/New_York"
+const string G_GEN = "1 · General"
+const string G_LV  = "2 · Levels"
+const string G_WIN = "3 · Session & range windows (New York time)"
+const string G_ALR = "4 · Alerts"
+
+// ──────────────────────────────────────────── INPUTS ─────────────────────────────────────────────
+dayMode   = input.string("Exchange", "Day / week boundary", options = ["Exchange", "18:00 New York", "00:00 New York"], group = G_GEN, tooltip = "Exchange: the symbol's own daily and weekly bars (CME futures 18:00 NY, crypto 00:00 UTC, stocks the regular session), requested with no lookahead, so it works with a short chart history.\n18:00 / 00:00 New York: days and weeks are built from the chart's own bars, so enough history must be loaded.")
+lineExt   = input.string("From origin", "Line extent", options = ["From origin", "Across chart"], group = G_GEN, tooltip = "From origin: each line starts where the level was set (day start, session high bar, swing bar...).\nAcross chart: full-width horizontal lines.")
+lineW     = input.int(1, "Line width", minval = 1, maxval = 4, group = G_GEN)
+lblSizeIn = input.string("Small", "Label size", options = ["Tiny", "Small", "Normal"], group = G_GEN)
+lblOffset = input.int(5, "Label offset (bars)", minval = 0, maxval = 100, group = G_GEN)
+lblPrice  = input.bool(true, "Show prices on labels", group = G_GEN)
+mergeK    = input.float(0.15, "Merge labels within (x avg bar)", minval = 0.0, step = 0.05, group = G_GEN, tooltip = "Levels closer than this share one label, e.g. 'PDH · Asia H'.")
+scaleTags = input.bool(true, "Price-scale tags", group = G_GEN, inline = "tag")
+tagPct    = input.float(3.0, "within %", minval = 0.1, step = 0.5, group = G_GEN, inline = "tag", tooltip = "Shows each level's price on the right price scale in the level's color. Levels farther than this % from the current price get no tag, so they can't squeeze the chart's autoscale. Their lines and labels are still drawn.")
+fadeTaken = input.bool(true, "Fade levels already traded through", group = G_GEN, tooltip = "A level counts as taken once price trades through it after it was set (e.g. today's high goes above PDH, or price trades above the Asia high after Asia closes). Taken levels are drawn fainter and marked in the tooltip.")
+
+lvPD    = input.bool(true, "Prev day H/L", group = G_LV, inline = "pd")
+colPD   = input.color(#d1d4dc, "", group = G_LV, inline = "pd")
+stPD    = input.string("Solid", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "pd")
+lvPW    = input.bool(true, "Prev week H/L", group = G_LV, inline = "pw")
+colPW   = input.color(#b39ddb, "", group = G_LV, inline = "pw")
+stPW    = input.string("Solid", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "pw")
+lvDO    = input.bool(true, "Daily open", group = G_LV, inline = "do")
+colDO   = input.color(#90a4ae, "", group = G_LV, inline = "do")
+stDO    = input.string("Dashed", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "do")
+lvWO    = input.bool(true, "Weekly open", group = G_LV, inline = "wo")
+colWO   = input.color(#9575cd, "", group = G_LV, inline = "wo")
+stWO    = input.string("Dashed", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "wo")
+lvAs    = input.bool(true, "Asia H/L", group = G_LV, inline = "as")
+colAs   = input.color(#4dd0e1, "", group = G_LV, inline = "as")
+stAs    = input.string("Dotted", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "as")
+lvLo    = input.bool(true, "London H/L", group = G_LV, inline = "lo")
+colLo   = input.color(#64b5f6, "", group = G_LV, inline = "lo")
+stLo    = input.string("Dotted", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "lo")
+lvNy    = input.bool(true, "New York H/L", group = G_LV, inline = "ny")
+colNy   = input.color(#ffb74d, "", group = G_LV, inline = "ny")
+stNy    = input.string("Dotted", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "ny")
+lvMid   = input.bool(true, "Midnight open", group = G_LV, inline = "mo")
+colMid  = input.color(#f48fb1, "", group = G_LV, inline = "mo")
+stMid   = input.string("Dashed", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "mo")
+lv930   = input.bool(true, "09:30 open", group = G_LV, inline = "o9")
+col930  = input.color(#fff59d, "", group = G_LV, inline = "o9")
+st930   = input.string("Dashed", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "o9")
+lv18    = input.bool(false, "18:00 open", group = G_LV, inline = "o18")
+col18   = input.color(#bcaaa4, "", group = G_LV, inline = "o18")
+st18    = input.string("Dashed", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "o18")
+lvOR15  = input.bool(true, "15m opening range", group = G_LV, inline = "or15")
+colOR15 = input.color(#81c784, "", group = G_LV, inline = "or15")
+stOR15  = input.string("Dashed", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "or15")
+lvOR60  = input.bool(true, "1h opening range", group = G_LV, inline = "or60")
+colOR60 = input.color(#4db6ac, "", group = G_LV, inline = "or60")
+stOR60  = input.string("Dashed", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "or60")
+lvSR    = input.bool(true, "Swing S/R", group = G_LV, inline = "sr")
+colSR   = input.color(#787b86, "", group = G_LV, inline = "sr")
+stSR    = input.string("Dotted", "", options = ["Solid", "Dashed", "Dotted"], group = G_LV, inline = "sr")
+srCount = input.int(2, "S/R per side", minval = 1, maxval = 3, group = G_LV, inline = "sr2")
+srLen   = input.int(10, "swing strength", minval = 2, maxval = 50, group = G_LV, inline = "sr2", tooltip = "Swing S/R = the nearest unbroken swing highs above price (R) and swing lows below price (S). A swing needs this many bars on each side, so it is confirmed that many bars later. A level is removed once a bar closes through it.")
+
+sesAs   = input.session("2000-0000", "Asia", group = G_WIN)
+sesLo   = input.session("0200-0500", "London", group = G_WIN)
+sesNa   = input.session("0930-1200", "NY AM", group = G_WIN)
+sesNp   = input.session("1330-1600", "NY PM", group = G_WIN, tooltip = "New York H/L spans NY AM start to NY PM end.")
+or15Ses = input.session("0930-0945", "15m opening range", group = G_WIN)
+or60Ses = input.session("0930-1030", "1h opening range", group = G_WIN)
+shadeOn = input.bool(false, "Shade Asia / London / NY AM / NY PM", group = G_WIN, tooltip = "Off by default because Pure Price Action [K] already shades sessions. Turn it on when you use this indicator on its own. Uses the Asia, London and New York level colors.")
+shadeT  = input.int(93, "Shading transparency", minval = 50, maxval = 100, group = G_WIN)
+
+alCross = input.bool(true, "Close through a key level", group = G_ALR, tooltip = "For these toggles, create ONE alert with the condition 'Any alert() function call'. Developing (still forming) session levels are ignored.")
+alTaken = input.bool(false, "PDH / PDL / PWH / PWL taken", group = G_ALR)
+
+// ─────────────────────────────────────────── SETTINGS ────────────────────────────────────────────
+lblSz    = lblSizeIn == "Normal" ? size.normal : lblSizeIn == "Small" ? size.small : size.tiny
+extMode  = lineExt == "Across chart" ? extend.both : extend.none
+cf       = barstate.isconfirmed
+tick     = syminfo.mintick
+intraday = timeframe.isintraday
+tfSec    = timeframe.in_seconds()
+tfMin    = tfSec / 60.0
+noCol    = color.new(color.black, 100)
+avgR     = math.max(nz(ta.sma(high - low, 20), high - low), tick)
+prevCl   = nz(close[1], close)
+
+// ───────────────────────────────────────── TYPES / HELPERS ───────────────────────────────────────
+type SessLv
+    float hi       = na
+    float lo       = na
+    int   hiBar    = na
+    int   loBar    = na
+    int   startBar = na
+    float postHi   = na
+    float postLo   = na
+    bool  active   = false
+    bool  done     = false
+
+type Lvl
+    float  price
+    int    x1
+    string name
+    string full
+    color  col
+    string lstyle
+    bool   taken
+
+f_style(string s) =>
+    s == "Dashed" ? line.style_dashed : s == "Dotted" ? line.style_dotted : line.style_solid
+
+f_px(float p) =>
+    str.tostring(p, format.mintick)
+
+f_addLv(array<float> p, array<string> n, float v, string nm) =>
+    if not na(v)
+        p.push(v)
+        n.push(nm)
+
+f_reg(array<Lvl> reg, bool show, float p, int x1, string nm, string full, color c, string st, bool tk) =>
+    if show and not na(p)
+        reg.push(Lvl.new(p, na(x1) ? bar_index - 1 : x1, nm, full, c, st, tk))
+
+f_nthP(array<float> p, array<int> idx, int k) =>
+    idx.size() > k ? p.get(idx.get(k)) : na
+
+f_nthB(array<int> b, array<int> idx, int k) =>
+    idx.size() > k ? b.get(idx.get(k)) : na
+
+// high / low of a recurring time window, plus the range traded after it closed
+method track(SessLv s, bool inS) =>
+    if inS and not s.active
+        s.hi       := high
+        s.lo       := low
+        s.hiBar    := bar_index
+        s.loBar    := bar_index
+        s.startBar := bar_index
+        s.postHi   := na
+        s.postLo   := na
+        s.active   := true
+        s.done     := false
+    else if inS
+        if high > s.hi
+            s.hi    := high
+            s.hiBar := bar_index
+        if low < s.lo
+            s.lo    := low
+            s.loBar := bar_index
+    else if s.active
+        s.active := false
+        s.done   := true
+        s.postHi := high
+        s.postLo := low
+    else if s.done
+        s.postHi := math.max(s.postHi, high)
+        s.postLo := math.min(s.postLo, low)
+    s
+
+method hiTaken(SessLv s) =>
+    s.done and not na(s.postHi) and s.postHi > s.hi
+
+method loTaken(SessLv s) =>
+    s.done and not na(s.postLo) and s.postLo < s.lo
+
+// ─────────────────────────────────────── SESSIONS & RANGES ───────────────────────────────────────
+f_inSess(string s) =>
+    intraday and not na(time(timeframe.period, s, TZ))
+
+inAs   = f_inSess(sesAs)
+inLo   = f_inSess(sesLo)
+inNa   = f_inSess(sesNa)
+inNp   = f_inSess(sesNp)
+inNy   = f_inSess(str.substring(sesNa, 0, 4) + "-" + str.substring(sesNp, 5, 9))
+or15Ok = intraday and tfSec <= 900
+or60Ok = intraday and tfSec <= 3600
+inO15  = or15Ok and f_inSess(or15Ses)
+inO60  = or60Ok and f_inSess(or60Ses)
+
+var SessLv sAs  = SessLv.new()
+var SessLv sLo  = SessLv.new()
+var SessLv sNy  = SessLv.new()
+var SessLv sO15 = SessLv.new()
+var SessLv sO60 = SessLv.new()
+sAs.track(inAs)
+sLo.track(inLo)
+sNy.track(inNy)
+sO15.track(inO15)
+sO60.track(inO60)
+
+// ─────────────────────────────────────── TIME-OF-DAY OPENS ───────────────────────────────────────
+// exact when the chart timeframe divides the time; otherwise the first bar after it
+nyMod   = hour(time, TZ) * 60 + minute(time, TZ)
+prevMod = nz(nyMod[1], -1)
+f_tEvt(int tgt) =>
+    intraday and nyMod >= tgt and (prevMod < tgt or prevMod > nyMod) and nyMod - tgt <= math.max(tfMin, 1.0)
+
+var float oMid     = na
+var int   oMidBar  = na
+var float o930     = na
+var int   o930Bar  = na
+var float o1800    = na
+var int   o1800Bar = na
+if f_tEvt(0)
+    oMid    := open
+    oMidBar := bar_index
+if f_tEvt(570)
+    o930    := open
+    o930Bar := bar_index
+if f_tEvt(1080)
+    o1800    := open
+    o1800Bar := bar_index
+
+// ──────────────────────────────────────── DAY / WEEK LEVELS ──────────────────────────────────────
+shiftMs  = dayMode == "18:00 New York" ? 6 * 3600000 : 0
+tdT      = time + shiftMs
+dayKey   = year(tdT, TZ) * 10000 + month(tdT, TZ) * 100 + dayofmonth(tdT, TZ)
+dowAdj   = (dayofweek(tdT, TZ) + 5) % 7
+tcD      = timeframe.change("1D")
+tcW      = timeframe.change("1W")
+newDayNY = dayKey != nz(dayKey[1], -1)
+newWkNY  = newDayNY and dowAdj < nz(dowAdj[1], 7)
+useSec   = dayMode == "Exchange"
+newDay   = useSec ? tcD : newDayNY
+newWeek  = useSec ? tcW : newWkNY
+
+var float dHi    = na
+var float dLo    = na
+var float pdHc   = na
+var float pdLc   = na
+var float dOpen  = na
+var int   dStart = na
+var float wHi    = na
+var float wLo    = na
+var float pwHc   = na
+var float pwLc   = na
+var float wOpen  = na
+var int   wStart = na
+if newDay
+    pdHc   := dHi
+    pdLc   := dLo
+    dHi    := high
+    dLo    := low
+    dOpen  := open
+    dStart := bar_index
+else
+    dHi := math.max(nz(dHi, high), high)
+    dLo := math.min(nz(dLo, low), low)
+if newWeek
+    pwHc   := wHi
+    pwLc   := wLo
+    wHi    := high
+    wLo    := low
+    wOpen  := open
+    wStart := bar_index
+else
+    wHi := math.max(nz(wHi, high), high)
+    wLo := math.min(nz(wLo, low), low)
+
+reqD = intraday ? "1D" : timeframe.period
+reqW = intraday ? "1W" : timeframe.period
+[sPdH, sPdL] = request.security(syminfo.tickerid, reqD, [high[1], low[1]], lookahead = barmerge.lookahead_on)
+[sPwH, sPwL] = request.security(syminfo.tickerid, reqW, [high[1], low[1]], lookahead = barmerge.lookahead_on)
+pdH = useSec ? sPdH : pdHc
+pdL = useSec ? sPdL : pdLc
+pwH = useSec ? sPwH : pwHc
+pwL = useSec ? sPwL : pwLc
+
+pdHTk = not na(pdH) and dHi > pdH
+pdLTk = not na(pdL) and dLo < pdL
+pwHTk = not na(pwH) and wHi > pwH
+pwLTk = not na(pwL) and wLo < pwL
+
+// ───────────────────────────────────────── SWING S / R ───────────────────────────────────────────
+ph = ta.pivothigh(high, srLen, srLen)
+pl = ta.pivotlow(low, srLen, srLen)
+var array<float> srHP = array.new<float>()
+var array<int>   srHB = array.new<int>()
+var array<float> srLP = array.new<float>()
+var array<int>   srLB = array.new<int>()
+if not na(ph)
+    srHP.unshift(ph)
+    srHB.unshift(bar_index - srLen)
+    if srHP.size() > 10
+        srHP.pop()
+        srHB.pop()
+if not na(pl)
+    srLP.unshift(pl)
+    srLB.unshift(bar_index - srLen)
+    if srLP.size() > 10
+        srLP.pop()
+        srLB.pop()
+if srHP.size() > 0
+    for i = srHP.size() - 1 to 0
+        if close > srHP.get(i)
+            srHP.remove(i)
+            srHB.remove(i)
+if srLP.size() > 0
+    for i = srLP.size() - 1 to 0
+        if close < srLP.get(i)
+            srLP.remove(i)
+            srLB.remove(i)
+// nearest first: resistances ascending (closest above), supports descending (closest below)
+rIdx = srHP.sort_indices(order.ascending)
+sIdx = srLP.sort_indices(order.descending)
+r1 = f_nthP(srHP, rIdx, 0)
+r2 = f_nthP(srHP, rIdx, 1)
+r3 = f_nthP(srHP, rIdx, 2)
+s1 = f_nthP(srLP, sIdx, 0)
+s2 = f_nthP(srLP, sIdx, 1)
+s3 = f_nthP(srLP, sIdx, 2)
+
+// ───────────────────────────────────────── PRICE-SCALE TAGS ──────────────────────────────────────
+f_tag(bool show, float p) =>
+    scaleTags and show and not na(p) and math.abs(p - close) <= close * tagPct / 100 ? p : na
+
+f_tagCol(color c, bool tk) =>
+    fadeTaken and tk ? color.new(c, 55) : c
+
+plot(f_tag(lvPD and intraday, pdH), "PDH", color = f_tagCol(colPD, pdHTk), display = display.price_scale)
+plot(f_tag(lvPD and intraday, pdL), "PDL", color = f_tagCol(colPD, pdLTk), display = display.price_scale)
+plot(f_tag(lvPW and intraday, pwH), "PWH", color = f_tagCol(colPW, pwHTk), display = display.price_scale)
+plot(f_tag(lvPW and intraday, pwL), "PWL", color = f_tagCol(colPW, pwLTk), display = display.price_scale)
+plot(f_tag(lvDO and intraday, dOpen), "Daily open", color = colDO, display = display.price_scale)
+plot(f_tag(lvWO and intraday, wOpen), "Weekly open", color = colWO, display = display.price_scale)
+plot(f_tag(lvAs, sAs.hi), "Asia H", color = f_tagCol(colAs, sAs.hiTaken()), display = display.price_scale)
+plot(f_tag(lvAs, sAs.lo), "Asia L", color = f_tagCol(colAs, sAs.loTaken()), display = display.price_scale)
+plot(f_tag(lvLo, sLo.hi), "London H", color = f_tagCol(colLo, sLo.hiTaken()), display = display.price_scale)
+plot(f_tag(lvLo, sLo.lo), "London L", color = f_tagCol(colLo, sLo.loTaken()), display = display.price_scale)
+plot(f_tag(lvNy, sNy.hi), "NY H", color = f_tagCol(colNy, sNy.hiTaken()), display = display.price_scale)
+plot(f_tag(lvNy, sNy.lo), "NY L", color = f_tagCol(colNy, sNy.loTaken()), display = display.price_scale)
+plot(f_tag(lvMid, oMid), "Midnight open", color = colMid, display = display.price_scale)
+plot(f_tag(lv930, o930), "09:30 open", color = col930, display = display.price_scale)
+plot(f_tag(lv18, o1800), "18:00 open", color = col18, display = display.price_scale)
+plot(f_tag(lvOR15 and or15Ok, sO15.hi), "OR15 H", color = f_tagCol(colOR15, sO15.hiTaken()), display = display.price_scale)
+plot(f_tag(lvOR15 and or15Ok, sO15.lo), "OR15 L", color = f_tagCol(colOR15, sO15.loTaken()), display = display.price_scale)
+plot(f_tag(lvOR60 and or60Ok, sO60.hi), "OR60 H", color = f_tagCol(colOR60, sO60.hiTaken()), display = display.price_scale)
+plot(f_tag(lvOR60 and or60Ok, sO60.lo), "OR60 L", color = f_tagCol(colOR60, sO60.loTaken()), display = display.price_scale)
+plot(f_tag(lvSR and srCount >= 1, r1), "R1", color = colSR, display = display.price_scale)
+plot(f_tag(lvSR and srCount >= 2, r2), "R2", color = colSR, display = display.price_scale)
+plot(f_tag(lvSR and srCount >= 3, r3), "R3", color = colSR, display = display.price_scale)
+plot(f_tag(lvSR and srCount >= 1, s1), "S1", color = colSR, display = display.price_scale)
+plot(f_tag(lvSR and srCount >= 2, s2), "S2", color = colSR, display = display.price_scale)
+plot(f_tag(lvSR and srCount >= 3, s3), "S3", color = colSR, display = display.price_scale)
+
+bgcolor(shadeOn and inAs ? color.new(colAs, shadeT) : na, title = "Asia session")
+bgcolor(shadeOn and inLo ? color.new(colLo, shadeT) : na, title = "London session")
+bgcolor(shadeOn and inNa ? color.new(colNy, shadeT) : na, title = "NY AM session")
+bgcolor(shadeOn and inNp ? color.new(colNy, math.min(shadeT + 2, 100)) : na, title = "NY PM session")
+
+// ─────────────────────────────────── LINES & LABELS (last bar) ───────────────────────────────────
+var array<Lvl>   lvReg    = array.new<Lvl>()
+var array<line>  lvLines  = array.new<line>()
+var array<label> lvLabels = array.new<label>()
+
+f_lvLabel(float p, string t, string tip, color c) =>
+    label.new(bar_index + lblOffset, p, lblPrice ? t + "  " + f_px(p) : t, style = label.style_label_left, color = noCol, textcolor = c, size = lblSz, tooltip = tip)
+
+if barstate.islast
+    for ln in lvLines
+        ln.delete()
+    lvLines.clear()
+    for lb in lvLabels
+        lb.delete()
+    lvLabels.clear()
+    lvReg.clear()
+    if intraday
+        f_reg(lvReg, lvPD, pdH, dStart, "PDH", "Previous day high", colPD, stPD, pdHTk)
+        f_reg(lvReg, lvPD, pdL, dStart, "PDL", "Previous day low", colPD, stPD, pdLTk)
+        f_reg(lvReg, lvPW, pwH, wStart, "PWH", "Previous week high", colPW, stPW, pwHTk)
+        f_reg(lvReg, lvPW, pwL, wStart, "PWL", "Previous week low", colPW, stPW, pwLTk)
+        f_reg(lvReg, lvDO, dOpen, dStart, "DO", "Daily open", colDO, stDO, false)
+        f_reg(lvReg, lvWO, wOpen, wStart, "WO", "Weekly open", colWO, stWO, false)
+        f_reg(lvReg, lvAs, sAs.hi, sAs.hiBar, "Asia H", sAs.active ? "Asia high (forming)" : "Asia high", colAs, stAs, sAs.hiTaken())
+        f_reg(lvReg, lvAs, sAs.lo, sAs.loBar, "Asia L", sAs.active ? "Asia low (forming)" : "Asia low", colAs, stAs, sAs.loTaken())
+        f_reg(lvReg, lvLo, sLo.hi, sLo.hiBar, "Lon H", sLo.active ? "London high (forming)" : "London high", colLo, stLo, sLo.hiTaken())
+        f_reg(lvReg, lvLo, sLo.lo, sLo.loBar, "Lon L", sLo.active ? "London low (forming)" : "London low", colLo, stLo, sLo.loTaken())
+        f_reg(lvReg, lvNy, sNy.hi, sNy.hiBar, "NY H", sNy.active ? "New York high (forming)" : "New York high", colNy, stNy, sNy.hiTaken())
+        f_reg(lvReg, lvNy, sNy.lo, sNy.loBar, "NY L", sNy.active ? "New York low (forming)" : "New York low", colNy, stNy, sNy.loTaken())
+        f_reg(lvReg, lvMid, oMid, oMidBar, "00:00", "Midnight open (New York)", colMid, stMid, false)
+        f_reg(lvReg, lv930, o930, o930Bar, "09:30", "09:30 open (New York)", col930, st930, false)
+        f_reg(lvReg, lv18, o1800, o1800Bar, "18:00", "18:00 open (New York)", col18, st18, false)
+        f_reg(lvReg, lvOR15 and or15Ok, sO15.hi, sO15.startBar, "OR15 H", "15-minute opening range high", colOR15, stOR15, sO15.hiTaken())
+        f_reg(lvReg, lvOR15 and or15Ok, sO15.lo, sO15.startBar, "OR15 L", "15-minute opening range low", colOR15, stOR15, sO15.loTaken())
+        f_reg(lvReg, lvOR60 and or60Ok, sO60.hi, sO60.startBar, "OR60 H", "1-hour opening range high", colOR60, stOR60, sO60.hiTaken())
+        f_reg(lvReg, lvOR60 and or60Ok, sO60.lo, sO60.startBar, "OR60 L", "1-hour opening range low", colOR60, stOR60, sO60.loTaken())
+    int nSR = math.min(srCount, 3)
+    for k = 0 to nSR - 1
+        f_reg(lvReg, lvSR, f_nthP(srHP, rIdx, k), f_nthB(srHB, rIdx, k), "R" + str.tostring(k + 1), "Unbroken swing high (resistance)", colSR, stSR, false)
+        f_reg(lvReg, lvSR, f_nthP(srLP, sIdx, k), f_nthB(srLB, sIdx, k), "S" + str.tostring(k + 1), "Unbroken swing low (support)", colSR, stSR, false)
+    int n = lvReg.size()
+    if n > 0
+        array<float> prices = array.new<float>()
+        for item in lvReg
+            prices.push(item.price)
+        array<int> ord = prices.sort_indices(order.ascending)
+        float  mTol = mergeK * avgR
+        float  cP   = na
+        string cT   = ""
+        string cTip = ""
+        color  cC   = na
+        for j = 0 to n - 1
+            Lvl lv = lvReg.get(ord.get(j))
+            color lc = fadeTaken and lv.taken ? color.new(lv.col, 60) : lv.col
+            string tipLine = lv.full + ": " + f_px(lv.price) + (lv.taken ? " · taken ✓" : "")
+            lvLines.push(line.new(math.max(lv.x1, bar_index - 4900), lv.price, bar_index + lblOffset, lv.price, extend = extMode, color = lc, style = f_style(lv.lstyle), width = lineW))
+            if not na(cP) and math.abs(lv.price - cP) <= mTol
+                cT   := cT + " · " + lv.name
+                cTip := cTip + "\n" + tipLine
+            else
+                if not na(cP)
+                    lvLabels.push(f_lvLabel(cP, cT, cTip, cC))
+                cP   := lv.price
+                cT   := lv.name
+                cTip := tipLine
+                cC   := lc
+        if not na(cP)
+            lvLabels.push(f_lvLabel(cP, cT, cTip, cC))
+
+// ──────────────────────────────────────────── ALERTS ─────────────────────────────────────────────
+// completed levels only (a forming session high/low moves with price)
+var array<float>  aP = array.new<float>()
+var array<string> aN = array.new<string>()
+aP.clear()
+aN.clear()
+if intraday
+    f_addLv(aP, aN, lvPD ? pdH : na, "PDH")
+    f_addLv(aP, aN, lvPD ? pdL : na, "PDL")
+    f_addLv(aP, aN, lvPW ? pwH : na, "PWH")
+    f_addLv(aP, aN, lvPW ? pwL : na, "PWL")
+    f_addLv(aP, aN, lvDO ? dOpen : na, "daily open")
+    f_addLv(aP, aN, lvWO ? wOpen : na, "weekly open")
+    f_addLv(aP, aN, lvAs and sAs.done ? sAs.hi : na, "Asia high")
+    f_addLv(aP, aN, lvAs and sAs.done ? sAs.lo : na, "Asia low")
+    f_addLv(aP, aN, lvLo and sLo.done ? sLo.hi : na, "London high")
+    f_addLv(aP, aN, lvLo and sLo.done ? sLo.lo : na, "London low")
+    f_addLv(aP, aN, lvNy and sNy.done ? sNy.hi : na, "NY high")
+    f_addLv(aP, aN, lvNy and sNy.done ? sNy.lo : na, "NY low")
+    f_addLv(aP, aN, lvMid ? oMid : na, "midnight open")
+    f_addLv(aP, aN, lv930 ? o930 : na, "09:30 open")
+    f_addLv(aP, aN, lv18 ? o1800 : na, "18:00 open")
+    f_addLv(aP, aN, lvOR15 and or15Ok and sO15.done ? sO15.hi : na, "15m OR high")
+    f_addLv(aP, aN, lvOR15 and or15Ok and sO15.done ? sO15.lo : na, "15m OR low")
+    f_addLv(aP, aN, lvOR60 and or60Ok and sO60.done ? sO60.hi : na, "1h OR high")
+    f_addLv(aP, aN, lvOR60 and or60Ok and sO60.done ? sO60.lo : na, "1h OR low")
+string crossUp = ""
+string crossDn = ""
+if aP.size() > 0
+    for i = 0 to aP.size() - 1
+        float p = aP.get(i)
+        if close > p and prevCl <= p
+            crossUp := crossUp == "" ? aN.get(i) : crossUp + ", " + aN.get(i)
+        else if close < p and prevCl >= p
+            crossDn := crossDn == "" ? aN.get(i) : crossDn + ", " + aN.get(i)
+anyCross = crossUp != "" or crossDn != ""
+newTaken = (pdHTk and not pdHTk[1]) or (pdLTk and not pdLTk[1]) or (pwHTk and not pwHTk[1]) or (pwLTk and not pwLTk[1])
+
+alertcondition(cf and anyCross, "Key level crossed", "PPA Levels [K]: {{ticker}} ({{interval}}) closed through a key level at {{close}}")
+alertcondition(cf and newTaken, "PDH / PDL / PWH / PWL taken", "PPA Levels [K]: {{ticker}} ({{interval}}) traded through a previous day/week extreme")
+
+string tkr = syminfo.ticker + " " + timeframe.period
+if alCross and cf and crossUp != ""
+    alert("PPA Levels [K] | " + tkr + " closed above " + crossUp + " @ " + f_px(close), alert.freq_once_per_bar_close)
+if alCross and cf and crossDn != ""
+    alert("PPA Levels [K] | " + tkr + " closed below " + crossDn + " @ " + f_px(close), alert.freq_once_per_bar_close)
+if alTaken and cf and pdHTk and not pdHTk[1]
+    alert("PPA Levels [K] | " + tkr + " took the previous day high " + f_px(pdH), alert.freq_once_per_bar_close)
+if alTaken and cf and pdLTk and not pdLTk[1]
+    alert("PPA Levels [K] | " + tkr + " took the previous day low " + f_px(pdL), alert.freq_once_per_bar_close)
+if alTaken and cf and pwHTk and not pwHTk[1]
+    alert("PPA Levels [K] | " + tkr + " took the previous week high " + f_px(pwH), alert.freq_once_per_bar_close)
+if alTaken and cf and pwLTk and not pwLTk[1]
+    alert("PPA Levels [K] | " + tkr + " took the previous week low " + f_px(pwL), alert.freq_once_per_bar_close)

@@ -4,7 +4,10 @@ A Pine Script v6 overlay indicator for TradingView that reads the chart bar by
 bar, inspired by Al Brooks' price action method. It reimplements the public
 concepts from Brooks' books. It does not copy anyone's proprietary indicator.
 
-**File:** [`pure_price_action_k.pine`](pure_price_action_k.pine)
+**Files:**
+- [`pure_price_action_k.pine`](pure_price_action_k.pine): the full price action indicator.
+- [`key_levels_k.pine`](key_levels_k.pine): **Pure Price Action [K] · Key Levels**, a
+  standalone levels-only version (see [Key Levels version](#key-levels-version)).
 
 ## Install
 
@@ -132,3 +135,39 @@ structured second opinion, not as orders.
   1-hour opening range needs 1h or lower.
 - Default sessions (New York time): Asia 20:00–00:00, London 02:00–05:00,
   NY AM 09:30–12:00, NY PM 13:30–16:00. They are all editable.
+
+## Key Levels version
+
+[`key_levels_k.pine`](key_levels_k.pine) is a separate, lightweight indicator
+that only draws key levels. Use it on its own, or next to the main indicator
+with the main indicator's levels switched off (group 5) so nothing is drawn
+twice.
+
+What it adds over the levels in the main indicator:
+
+- **Everything on by default:** previous day and week high/low, daily and
+  weekly open, Asia, London and New York high/low, midnight and 09:30 opens,
+  15-minute and 1-hour opening ranges, and the nearest unbroken swing
+  resistance (R1, R2) and support (S1, S2). The 18:00 open is off by default
+  because, with the Exchange boundary on CME futures, it equals the daily open.
+- **Price-scale tags** in each level's color, like the tags on the right axis
+  of the reference charts. Levels more than 3% from price get no tag so they
+  don't squeeze the autoscale; their lines and labels are still drawn.
+- **Prices on the labels** by default, at the **Small** size.
+- **Taken levels fade.** A level is "taken" once price trades through it after
+  it was set, for example today's high above PDH, or price above the Asia high
+  after Asia closes. The tooltip marks it `taken ✓`.
+- **Swing S/R shows the nearest levels.** It lists the closest unbroken swing
+  highs above price and swing lows below price, not just the most recent ones.
+  Swing strength defaults to 10 bars per side, so these are larger swings than
+  the main indicator's structure swings.
+- **Line extent:** from where each level was set (default), or across the whole
+  chart.
+- **Alerts:** close through any completed key level, and first trade through
+  PDH, PDL, PWH or PWL. Create one alert with **Any alert() function call**.
+  Two individual alert conditions are also available.
+- **Session shading** is available but off by default, because the main
+  indicator already shades sessions.
+
+Session times, opening-range windows and the day/week boundary work exactly as
+in the main indicator.
