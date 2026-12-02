@@ -137,12 +137,14 @@ i_or18m  = input.int(15, "18:00 opening range (minutes)", minval = 1, maxval = 2
 i_cOr    = input.bool(false, "Opening-range bias filter (long above / short below last OR mid)", group = G_SES)
 
 G_VIS = "⑨ Display"
-i_clean    = input.bool(false, "Clean mode", group = G_VIS, tooltip = "Only the active setup and a compact dashboard.")
-i_dash     = input.bool(true, "Show setup dashboard", group = G_VIS)
-i_dashPos  = input.string("Top right", "Dashboard position", options = ["Top right", "Top left", "Bottom right", "Bottom left", "Middle right"], group = G_VIS)
+i_clean    = input.bool(false, "Clean mode", group = G_VIS, tooltip = "Chart drawings: only the active setup (Scamer, entries, TP1).")
+i_dash     = input.bool(true, "Show trading dashboard", group = G_VIS)
+i_dashPos  = input.string("Top right", "Trading dashboard position", options = ["Top right", "Middle right", "Bottom right", "Top left", "Middle left", "Bottom left", "Top center", "Bottom center"], group = G_VIS)
 i_stats    = input.bool(true, "Show performance dashboard", group = G_VIS)
-i_statsPos = input.string("Bottom right", "Performance position", options = ["Top right", "Top left", "Bottom right", "Bottom left", "Middle right"], group = G_VIS)
-i_txtSize  = input.string("Small", "Text size", options = ["Tiny", "Small", "Normal"], group = G_VIS)
+i_statsPos = input.string("Bottom right", "Performance dashboard position", options = ["Top right", "Middle right", "Bottom right", "Top left", "Middle left", "Bottom left", "Top center", "Bottom center"], group = G_VIS)
+i_dashTxt  = input.string("Tiny", "Dashboard text size", options = ["Tiny", "Small", "Normal"], group = G_VIS, tooltip = "Tiny is recommended on TradingView mobile.")
+i_dashBg   = input.int(25, "Dashboard background transparency (%)", minval = 0, maxval = 100, step = 5, group = G_VIS)
+i_txtSize  = input.string("Small", "Chart label text size", options = ["Tiny", "Small", "Normal"], group = G_VIS)
 i_hist     = input.bool(false, "Show historical setups", group = G_VIS)
 i_histMax  = input.int(30, "Historical setups kept", minval = 1, maxval = 60, group = G_VIS)
 i_marks    = input.bool(true, "Show fill / exit markers", group = G_VIS)
@@ -175,10 +177,13 @@ EPS     = 1e-12
 
 f_pos(string p) =>
     switch p
-        "Top left"     => position.top_left
-        "Bottom right" => position.bottom_right
-        "Bottom left"  => position.bottom_left
-        "Middle right" => position.middle_right
+        "Top left"      => position.top_left
+        "Bottom right"  => position.bottom_right
+        "Bottom left"   => position.bottom_left
+        "Middle right"  => position.middle_right
+        "Middle left"   => position.middle_left
+        "Top center"    => position.top_center
+        "Bottom center" => position.bottom_center
         => position.top_right
 
 // "HHMM-HHMM" -> minutes of day
@@ -1262,139 +1267,55 @@ if not isConf and barstate.islast
         dynLabels.push(label.new(bar_index, p, nms.get(j) + " (" + str.tostring(r) + ") " + f_px(p) + "  [dynamic]", style = label.style_label_left, color = color.new(cls.get(j), 85), textcolor = cls.get(j), size = txtSize))
 
 // ============================================================================
-// DASHBOARDS
+// DASHBOARDS (display only: nothing below changes any calculation)
 // ============================================================================
-var table dash = table.new(f_pos(i_dashPos), 2, 26, bgcolor = color.new(#131722, 10), frame_color = color.new(color.gray, 60), frame_width = 1, border_color = color.new(color.gray, 85), border_width = 1)
-var table perf = table.new(f_pos(i_statsPos), 4, 16, bgcolor = color.new(#131722, 10), frame_color = color.new(color.gray, 60), frame_width = 1, border_color = color.new(color.gray, 85), border_width = 1)
+C_BG    = color.new(#131722, i_dashBg)
+C_HEAD  = color.new(#2A2E39, i_dashBg)
+C_LBL   = #9598A1
+C_TXT   = #D1D4DC
+C_PEND  = #FF9800
+dTxt    = i_dashTxt == "Tiny" ? size.tiny : i_dashTxt == "Normal" ? size.normal : size.small
 
-f_c(int c, int r, string s, color col) =>
-    table.cell(perf, c, r, s, text_color = col, text_size = txtSize, text_halign = c % 2 == 0 ? text.align_left : text.align_right)
+var table dash = table.new(f_pos(i_dashPos), 2, 7, bgcolor = C_BG, frame_width = 0, border_width = 0)
+var table perf = table.new(f_pos(i_statsPos), 2, 6, bgcolor = C_BG, frame_width = 0, border_width = 0)
 
-f_row(table t, int r, string k, string v, color vc) =>
-    table.cell(t, 0, r, k, text_color = color.new(color.white, 25), text_size = txtSize, text_halign = text.align_left)
-    table.cell(t, 1, r, v, text_color = vc, text_size = txtSize, text_halign = text.align_right)
+f_cell(table t, int r, string k, string v, color vc, bool head) =>
+    table.cell(t, 0, r, k, text_color = head ? C_TXT : C_LBL, text_size = dTxt, text_halign = text.align_left, bgcolor = head ? C_HEAD : na)
+    table.cell(t, 1, r, v, text_color = vc, text_size = dTxt, text_halign = text.align_right, bgcolor = head ? C_HEAD : na)
 
+f_signCol(float x) =>
+    x > 0 ? c_long : x < 0 ? c_short : C_TXT
+
+// ---------------------------------------------------------------- trading dashboard
 if barstate.islast and i_dash
-    table.clear(dash, 0, 0, 1, 25)
-    color W = color.white
-    string mdir = msTrend == 1 and close > ema200 ? "Bullish" : msTrend == -1 and close < ema200 ? "Bearish" : msTrend == 1 ? "Bullish structure / below EMA200" : msTrend == -1 ? "Bearish structure / above EMA200" : "Neutral"
-    color mcol = str.startswith(mdir, "Bull") ? c_long : str.startswith(mdir, "Bear") ? c_short : color.gray
-    table.cell(dash, 0, 0, "Fibo+Vol Pro [K]", text_color = W, text_size = txtSize, text_halign = text.align_left)
-    table.cell(dash, 1, 0, isConf ? "CONFIRMED" : "DYNAMIC (repaints)", text_color = isConf ? c_long : color.orange, text_size = txtSize)
-    int r = 1
-    f_row(dash, r, "Market direction", mdir, mcol)
-    r += 1
-    if isConf
-        bool has = sState >= 1
-        f_row(dash, r, "Setup", has ? (sDir == 1 ? "LONG " : "SHORT ") + sId : "none", has ? (sDir == 1 ? c_long : c_short) : color.gray)
-        r += 1
-        f_row(dash, r, "Status", sStatus, W)
-        r += 1
-        if has or sLastResult != ""
-            if useE1
-                f_row(dash, r, "Entry 1", f_px(sE1) + (sF1 ? " ✔" : ""), c_entry)
-                r += 1
-            if useE2
-                f_row(dash, r, "Entry 2", f_px(sE2) + (sF2 ? " ✔" : ""), c_entry)
-                r += 1
-            f_row(dash, r, "Stop loss", f_px(sCur) + (sCur != sStop ? " (init " + f_px(sStop) + ")" : ""), c_stop)
-            r += 1
-            float qT = sQ1 + sQ2
-            float avgE = qT > 0 ? (sQ1 * sE1 + sQ2 * sE2) / qT : na
-            array<float> tps = array.from(sT1, sT2, sT3)
-            for j = 0 to 2
-                float tp = tps.get(j)
-                float pr = sQ1 * (math.abs(tp - sE1) - feeM * (sE1 + tp)) + sQ2 * (math.abs(tp - sE2) - feeM * (sE2 + tp))
-                string rrS = sRisk > 0 ? str.tostring(pr / sRisk, "#.##") + "R" : "-"
-                if not i_clean or j == 0
-                    f_row(dash, r, "TP" + str.tostring(j + 1), f_px(tp) + "  " + f_usd(pr) + "  " + rrS, c_tp)
-                    r += 1
-            f_row(dash, r, "Size (qty / notional)", str.tostring(qT, "#.####") + " / " + f_usd(qT * nz(avgE)), W)
-            r += 1
-            f_row(dash, r, "Dollar risk", f_usd(sRisk), c_stop)
-            r += 1
-        if not i_clean
-            f_row(dash, r, "Buy / Sell volume", str.tostring(buyPct, "#") + "% / " + str.tostring(100 - buyPct, "#") + "%", buyPct >= 50 ? c_long : c_short)
-            r += 1
-            f_row(dash, r, "Delta / CVD", str.tostring(delta, format.volume) + " / " + str.tostring(cvd, format.volume), delta >= 0 ? c_long : c_short)
-            r += 1
-            f_row(dash, r, "RVOL / Imbalance", str.tostring(rvol, "#.##") + "x / " + str.tostring(imbPct, "#") + "%" + (math.abs(imbPct) >= i_imbPct ? " !" : ""), math.abs(imbPct) >= i_imbPct ? (imbPct > 0 ? c_long : c_short) : W)
-            r += 1
-            f_row(dash, r, "Delta source", deltaSrc + " (not real aggressor data)", color.gray)
-            r += 1
-            f_row(dash, r, "Volume filter", i_cVol ? "ON" : "off", i_cVol ? c_long : color.gray)
-            r += 1
-        f_row(dash, r, "Account / floor", f_usd(acctBal) + " / " + f_usd(acctFloor), acctDead ? c_short : W)
-        r += 1
-        f_row(dash, r, "Remaining drawdown", f_usd(acctBal - acctFloor), (acctBal - acctFloor) < 3 * i_riskUsd ? c_short : W)
-        r += 1
-        f_row(dash, r, "Est. payout (split " + str.tostring(i_split) + "%)", f_usd(math.max(0, acctBal - i_acct) * i_split / 100.0), c_long)
-        r += 1
-    else
-        f_row(dash, r, "Note", "Levels move with the rolling window", color.orange)
-        r += 1
-        f_row(dash, r, "Buy / Sell / Delta", str.tostring(buyV, format.volume) + " / " + str.tostring(sellV, format.volume) + " / " + str.tostring(delta, format.volume), delta >= 0 ? c_long : c_short)
-        r += 1
-        f_row(dash, r, "Delta source", deltaSrc, color.gray)
+    table.clear(dash, 0, 0, 1, 6)
+    // market direction: structure and EMA 200 agree -> Bullish / Bearish, otherwise Neutral
+    string mdir = msTrend == 1 and close > ema200 ? "Bullish" : msTrend == -1 and close < ema200 ? "Bearish" : "Neutral"
+    color  mcol = mdir == "Bullish" ? c_long : mdir == "Bearish" ? c_short : C_TXT
+    bool   done = sState == 0 and str.startswith(sStatus, "Closed")
+    bool   won  = str.startswith(sLastResult, "WIN")
+    string setupTxt = not isConf ? "–" : sState >= 1 or done ? (sDir == 1 ? "Long" : "Short") : "–"
+    color  setupCol = setupTxt == "Long" ? c_long : setupTxt == "Short" ? c_short : C_TXT
+    string statTxt = not isConf ? "–" : sState == 1 ? "Pending" : sState == 2 ? "Active" : done ? "Completed" : "Waiting"
+    color  statCol = sState == 1 ? C_PEND : sState == 2 ? (sDir == 1 ? c_long : c_short) : done ? (won ? c_long : c_short) : C_TXT
+    f_cell(dash, 0, "Fibo+Vol Pro", isConf ? "Confirmed" : "Dynamic", isConf ? C_TXT : C_PEND, true)
+    f_cell(dash, 1, "Market", mdir, mcol, false)
+    f_cell(dash, 2, "Setup", setupTxt, setupCol, false)
+    f_cell(dash, 3, "Status", statTxt, statCol, false)
+    f_cell(dash, 4, "Buy / Sell", str.tostring(buyPct, "#") + "% / " + str.tostring(100 - buyPct, "#") + "%", buyPct > 50 ? c_long : buyPct < 50 ? c_short : C_TXT, false)
+    f_cell(dash, 5, "Delta / CVD", str.tostring(delta, format.volume) + " / " + str.tostring(cvd, format.volume), f_signCol(delta), false)
+    bool strongImb = math.abs(imbPct) >= i_imbPct
+    f_cell(dash, 6, "RVOL / Imb.", str.tostring(rvol, "#.##") + "x / " + str.tostring(imbPct, "#") + "%", strongImb ? f_signCol(imbPct) : C_TXT, false)
 
-if barstate.islast and i_stats and isConf and not i_clean
-    table.clear(perf, 0, 0, 3, 15)
-    color W = color.white
-    float wr = stN > 0 ? stW / stN * 100 : 0.0
-    float pf = stGL > 0 ? stGP / stGL : na
+// ---------------------------------------------------------------- performance dashboard (simulated, confirmed mode)
+if barstate.islast and i_stats and isConf
+    table.clear(perf, 0, 0, 1, 5)
+    float wr  = stN > 0 ? stW / stN * 100 : 0.0
+    float pf  = stGL > 0 ? stGP / stGL : na
     float net = stGP - stGL
-    float exp = stN > 0 ? net / stN : 0.0
-    float avgR = stN > 0 ? stSumR / stN : 0.0
-    f_c(0, 0, "Performance (simulated)", W)
-    f_c(1, 0, str.tostring(stN) + " trades", W)
-    f_c(2, 0, "Setups", W)
-    f_c(3, 0, str.tostring(stSetups), W)
-    f_c(0, 1, "Wins / Losses", W)
-    f_c(1, 1, str.tostring(stW) + " / " + str.tostring(stL), W)
-    f_c(2, 1, "Win rate", W)
-    f_c(3, 1, str.tostring(wr, "#.0") + "%", wr >= 50 ? c_long : W)
-    f_c(0, 2, "Profit factor", W)
-    f_c(1, 2, na(pf) ? "-" : str.tostring(pf, "#.00"), nz(pf) >= 1 ? c_long : c_short)
-    f_c(2, 2, "Expectancy", W)
-    f_c(3, 2, f_usd(exp) + " / " + str.tostring(avgR, "#.00") + "R", exp >= 0 ? c_long : c_short)
-    f_c(0, 3, "Gross profit / loss", W)
-    f_c(1, 3, f_usd(stGP) + " / " + f_usd(-stGL), W)
-    f_c(2, 3, "Net profit", W)
-    f_c(3, 3, f_usd(net), net >= 0 ? c_long : c_short)
-    f_c(0, 4, "Max drawdown", W)
-    f_c(1, 4, f_usd(-stMaxDD), stMaxDD >= i_maxDD ? c_short : W)
-    f_c(2, 4, "Max consec. W / L", W)
-    f_c(3, 4, str.tostring(stMaxCW) + " / " + str.tostring(stMaxCL), W)
-    f_c(0, 5, "TP1 / TP2 / TP3 hit", W)
-    f_c(1, 5, stN > 0 ? str.tostring(stTp1 / stN * 100, "#") + "% / " + str.tostring(stTp2 / stN * 100, "#") + "% / " + str.tostring(stTp3 / stN * 100, "#") + "%" : "-", W)
-    f_c(2, 5, "Break-even trades", W)
-    f_c(3, 5, str.tostring(stBE), W)
-    f_c(0, 6, "Long n / WR / net", W)
-    f_c(1, 6, str.tostring(stLN) + " / " + (stLN > 0 ? str.tostring(stLW / stLN * 100, "#") : "0") + "% / " + f_usd(stLNet), stLNet >= 0 ? c_long : c_short)
-    f_c(2, 6, "Short n / WR / net", W)
-    f_c(3, 6, str.tostring(stSN) + " / " + (stSN > 0 ? str.tostring(stSW / stSN * 100, "#") : "0") + "% / " + f_usd(stSNet), stSNet >= 0 ? c_long : c_short)
-    array<string> sn = array.from("Asia", "London", "New York", "Other")
-    for j = 0 to 3
-        int rr = 7 + int(j / 2)
-        int cc = (j % 2) * 2
-        int n = sesN.get(j)
-        f_c(cc, rr, sn.get(j), W)
-        f_c(cc + 1, rr, str.tostring(n) + " / " + (n > 0 ? str.tostring(sesW.get(j) / n * 100, "#") : "0") + "% / " + f_usd(sesNet.get(j)), sesNet.get(j) >= 0 ? c_long : c_short)
-    f_c(0, 9, "Prop breaches / accounts", W)
-    f_c(1, 9, str.tostring(breaches) + " / " + str.tostring(accounts), breaches > 0 ? c_short : c_long)
-    f_c(2, 9, "Payouts (count / $)", W)
-    f_c(3, 9, str.tostring(payouts) + " / " + f_usd(paidOut), W)
-    float costs = i_cost * accounts
-    f_c(0, 10, "Account cost / recovery", W)
-    f_c(1, 10, f_usd(costs) + " / " + f_usd(paidOut - costs), paidOut >= costs ? c_long : c_short)
-    bool eligible = not acctDead and acctBal - i_acct >= i_payoutMin and daysTraded >= i_payoutDays
-    f_c(2, 10, "Payout eligible now", W)
-    f_c(3, 10, eligible ? "YES" : "no", eligible ? c_long : color.gray)
-    f_c(0, 11, "Invalid / filtered / stale", W)
-    f_c(1, 11, str.tostring(stInvalid) + " / " + str.tostring(stFiltered) + " / " + str.tostring(stStale), color.gray)
-    f_c(2, 11, "Skipped (in trade)", W)
-    f_c(3, 11, str.tostring(stSkipped), color.gray)
-    f_c(0, 12, "Intrabar rule", W)
-    f_c(1, 12, i_ambig == "Stop first (conservative)" ? "stop first" : "open proximity", color.gray)
-    f_c(2, 12, "Fees / slip", W)
-    f_c(3, 12, str.tostring(i_feeMaker) + "/" + str.tostring(i_feeTaker) + "% / " + str.tostring(i_slipTicks) + "t", color.gray)
+    f_cell(perf, 0, "Performance", str.tostring(stN) + " trades", C_LBL, true)
+    f_cell(perf, 1, "Wins / Losses", str.tostring(stW) + " / " + str.tostring(stL), C_TXT, false)
+    f_cell(perf, 2, "Win rate", str.tostring(wr, "#.0") + "%", C_TXT, false)
+    f_cell(perf, 3, "Profit factor", na(pf) ? (stGP > 0 ? "∞" : "–") : str.tostring(pf, "#.00"), na(pf) ? (stGP > 0 ? c_long : C_TXT) : pf >= 1 ? c_long : c_short, false)
+    f_cell(perf, 4, "Net P&L", f_usd(net), f_signCol(net), false)
+    f_cell(perf, 5, "Max drawdown", stMaxDD > 0 ? f_usd(-stMaxDD) : "$0.00", stMaxDD > 0 ? c_short : C_TXT, false)

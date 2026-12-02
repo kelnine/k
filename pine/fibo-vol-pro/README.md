@@ -144,15 +144,20 @@ and feed the optional opening-range bias filter. Session statistics use the fill
 
 ## 9. Dashboards and visuals
 
-* **Setup dashboard.** Market direction (structure + EMA 200), active setup and status, Entry 1/2, working and initial stop,
-  TP1–3 with dollar profit and R:R after fees, quantity and notional, dollar risk, the volume block, account balance, floor, remaining
-  allowance, and the estimated payout after the split.
-* **Performance dashboard.** Trades, wins/losses, win rate, profit factor, expectancy ($ and R), gross and net, max drawdown,
-  consecutive wins and losses, TP1/2/3 hit rates, long vs short, per-session results, prop breaches and accounts used, payouts,
-  account-cost recovery, payout eligibility, and invalid/filtered/stale/skipped setup counts.
-* **Clean mode** shows only the active setup (Scamer, entries, TP1) and a compact dashboard. Historical setups are
-  hidden by default and can be shown (the last N are kept, within drawing limits).
-* Colours, text size and both dashboard positions are inputs.
+There are two compact two-column dashboards, built for TradingView mobile and for sharing the chart with another indicator.
+
+* **Trading dashboard** (top right by default): mode (Confirmed/Dynamic), market direction (Bullish/Bearish/Neutral,
+  where structure and EMA 200 must agree), setup direction (Long/Short), status (Pending in orange, Active, Completed, Waiting),
+  buy/sell volume %, delta/CVD, and RVOL/imbalance. Entries, stop and targets are already drawn on the chart, so they are not repeated.
+* **Performance dashboard** (bottom right by default, Confirmed mode): trades, wins/losses, win rate, profit factor,
+  net P&L and max drawdown.
+* Green marks bullish or positive values, red bearish or negative, orange pending, and grey is informational.
+* Each dashboard has its own on/off toggle and position (8 positions). Text size (Tiny is the default, for mobile) and
+  background transparency are adjustable.
+* All other statistics (expectancy, TP hit rates, sessions, long/short, prop breaches, payouts) are still calculated
+  and drive the alerts and risk logic. They are just no longer displayed.
+* **Clean mode** now only affects chart drawings (the active setup shows Scamer, entries and TP1). Historical setups are hidden by
+  default and can be shown. Line colours and label size are inputs.
 
 ## 10. Alerts and automation (AutoKel)
 
