@@ -70,10 +70,10 @@ and no trades, statistics or JSON alerts are produced.
 | **Held extreme** (default) | The lookback high is confirmed once *N* closed bars (default 5) fail to exceed it. Pivot-style, and exactly the original's "highest in lookback" made non-repainting. | Fixed *N* bars |
 | **ATR zigzag** | The extreme is confirmed once a close is *k*×ATR away from it (default 2.0). | Adaptive |
 
-In the backtest (`BACKTEST_REPORT.md` §2), *held extreme* was better than or equal to the zigzag on
-5m–1h. The zigzag only won some 4h comparisons, on small samples. Its larger confirmation move more
-often turns setups stale, and the trades that remain fill later in the pullback. The structure
-pivots (BOS/CHoCH) use a separate pivot length.
+In the backtest (`BACKTEST_REPORT.md` §2), *held extreme* beat the zigzag on **every** timeframe from 1m to 4h,
+pooled over 10 symbols (for example 5m: −0.11R vs −0.14R; 15m: −0.08R vs −0.11R per trade across all tested
+variants). The zigzag's larger confirmation move more often turns setups stale before they can be traded.
+The structure pivots (BOS/CHoCH) use a separate pivot length.
 
 ## 4. Trade management and execution realism
 
