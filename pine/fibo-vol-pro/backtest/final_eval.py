@@ -18,6 +18,8 @@ CANDIDATES = {
     "200_both_TP2_BOS (5m)": (5, dict(length=200, entryMode=3, exitMode=2, cStruct=2)),
     "200_both_TP2_BOS_HTF1D (5m)": (5, dict(length=200, entryMode=3, exitMode=2, cStruct=2, cHtf=True, htfMin=1440)),
     "200_both_TP2_HTF4H (15m)": (15, dict(length=200, entryMode=3, exitMode=2, cHtf=True, htfMin=240)),
+    "WF pick 5m: 200/conf10/both/TP2/BOS+HTF1D": (5, dict(length=200, confBars=10, entryMode=3, exitMode=2, cStruct=2, cHtf=True, htfMin=1440)),
+    "WF pick 15m: 200/conf10/both/TP2/HTF4H": (15, dict(length=200, confBars=10, entryMode=3, exitMode=2, cHtf=True, htfMin=240)),
 }
 STRESS = {"base (maker .02 / taker .05, 2 ticks)": {}, "open-proximity intrabar rule": dict(ambig=1),
           "all taker .05": dict(feeMaker=0.05), "taker .05 + 6 ticks slip": dict(feeMaker=0.05, slipTicks=6)}
