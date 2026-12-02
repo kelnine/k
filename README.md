@@ -18,6 +18,15 @@ fully custom canvas rendering engine, with no third-party charting library.
   structure (HH/HL/LH/LL), BOS/CHoCH market-structure breaks, order blocks and
   fair-value-gap zones (auto-extended until mitigated/filled), and equal-high/low
   liquidity pools, with a live trend read-out in the legend.
+- **Session Sweep Zones** — session-liquidity sweep & reclaim overlay. Marks the
+  Asia / London / NY AM highs & lows and the previous day's high/low (New York
+  time), flags a BUY when a low is swept and reclaimed (SELL for a high), and
+  draws the trade plan: buy/sell zone, entry, stop beyond the sweep and four TPs
+  taken from opposing liquidity (topped up with R multiples), trailing the stop
+  after TP2. Every setup is simulated on the loaded history and the legend shows
+  the tally — losers included. Intraday timeframes (≤ 1h) only. A TradingView
+  Pine Script port with the same rules and alerts is in
+  `pine/session-sweep-zones.pine`.
 - **Drawing tools** — trendlines, horizontal levels, Fibonacci retracements, and
   text notes. Select, drag, re-anchor endpoints, delete with `Del`. Saved per
   symbol in `localStorage`.

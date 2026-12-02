@@ -1,5 +1,6 @@
 import type { Candle } from '../data/types'
 import { makeSmc } from './smc'
+import { makeSessionSweep } from './sessionSweep'
 
 export type PlotStyle = 'line' | 'hist'
 
@@ -255,6 +256,7 @@ export const INDICATORS: IndicatorDef[] = [
     },
   },
   makeSmc(),
+  makeSessionSweep(),
 ]
 
 export function indicatorById(id: string): IndicatorDef | undefined {
