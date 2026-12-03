@@ -12,15 +12,15 @@
 //           liquidity, topped up with R multiples.
 //  Manage : TP2 hit → stop to entry, TP3 hit → stop to TP1.
 //
-//  Clean by design: the open trade is the only one with lines and labels
-//  (at the right edge). Past trades are small faded boxes, red for the risk
-//  and green up to the furthest target reached, with a tiny result tag on the
-//  stop-side corner; hover it for the full plan. Today's untaken levels only, no
-//  banners or running tallies. Every drawing is rebuilt on the last bar, so
-//  nothing piles up, and the logic only runs on confirmed bars, so signals do
-//  not repaint.
+//  Display: the open trade and the newest closed trades are drawn in full
+//  (entry / SL / TP ladder, one BUY/SELL banner hung beyond the stop, short
+//  labels at the right end; prices only on the open trade). Older trades
+//  shrink to faded boxes with a tiny result tag. Today's untaken levels only,
+//  merged when close. Stats table: trades, % reaching TP1, total R.
+//  Every drawing is rebuilt on the last bar, so nothing piles up, and the
+//  logic only runs on confirmed bars, so signals do not repaint.
 // ─────────────────────────────────────────────────────────────────────────────
-indicator("Session Sweep Zones", "SSZ", overlay = true, max_lines_count = 100, max_boxes_count = 100, max_labels_count = 150)
+indicator("Session Sweep Zones", "SSZ", overlay = true, max_lines_count = 150, max_boxes_count = 150, max_labels_count = 200)
 
 // ───── inputs
 grpS      = "Sessions"
@@ -42,10 +42,13 @@ maxTpR     = input.float(8.0, "Ignore liquidity beyond (R)", minval = 1, step = 
 grpV        = "Display"
 showLevels  = input.bool(true, "Session levels", group = grpV)
 mergeAtr    = input.float(0.3, "Merge levels closer than (ATR)", minval = 0, step = 0.05, group = grpV)
-showAsiaBox = input.bool(false, "Today's Asia range box", group = grpV)
-pastCount   = input.int(15, "Past trades on chart", minval = 0, maxval = 40, group = grpV, tooltip = "Closed trades drawn as small faded boxes with a result tag. 0 = open trade only.")
+showAsiaBox = input.bool(true, "Today's Asia range box", group = grpV)
+fullCount   = input.int(5, "Recent trades in full", minval = 0, maxval = 10, group = grpV, tooltip = "Newest closed trades drawn with their full TP ladder, labels and banner.")
+pastCount   = input.int(15, "Older trades as small boxes", minval = 0, maxval = 40, group = grpV, tooltip = "Trades before those: faded risk/reward boxes with a tiny result tag (hover it for the plan).")
+labelGap    = input.int(0, "Room for trade labels (bars, 0 = auto)", minval = 0, maxval = 200, group = grpV, tooltip = "A closed trade is drawn in full only if its labels have this many free bars before the next trade starts; otherwise it becomes a small box. Auto sizes the room from the zoom, so zooming in shows more trades in full (the script recalculates when you scroll or zoom).")
+showBanner  = input.bool(true, "BUY / SELL banners", group = grpV)
 extendBars  = input.int(8, "Extend lines right (bars)", minval = 2, maxval = 50, group = grpV)
-showTable   = input.bool(true, "Status table", group = grpV)
+showTable   = input.bool(true, "Stats table", group = grpV)
 bullCol     = input.color(#26a69a, "Long / target", inline = "c1", group = grpV)
 bearCol     = input.color(#ef5350, "Short / stop", inline = "c1", group = grpV)
 levelCol    = input.color(#9598a1, "Levels", inline = "c2", group = grpV)
@@ -169,13 +172,24 @@ closeTrade(Trade t, string why, float px) =>
     t.exitPx  := px
     true
 
+// R of a closed trade: an equal share is closed at each target hit, the rest at the final exit
+tradeR(Trade t) =>
+    int   n    = t.tp.size()
+    int   hits = 0
+    float r    = 0.0
+    for k = 0 to n - 1
+        if t.hit.get(k)
+            r    += (t.tp.get(k) - t.entry) * t.dir / t.risk / n
+            hits += 1
+    r + (n - hits) * ((t.exitPx - t.entry) * t.dir / t.risk) / n
+
 planText(Trade t) =>
     string s = (t.dir == 1 ? "Long · " : "Short · ") + t.why + "\nEntry " + str.tostring(t.entry, format.mintick) + "\nSL " + str.tostring(t.sl, format.mintick)
     for k = 0 to t.tp.size() - 1
         s += "\nTP" + str.tostring(k + 1) + " " + str.tostring(t.tp.get(k), format.mintick) + " (" + t.src.get(k) + ")" + (t.hit.get(k) ? " ✓" : "")
     if not t.isOpen
-        float r = (t.exitPx - t.entry) * t.dir / t.risk
-        s += "\nClosed: " + t.outcome + " @ " + str.tostring(t.exitPx, format.mintick) + " (" + (r >= 0 ? "+" : "") + str.tostring(r, "0.0") + "R)"
+        float r = tradeR(t)
+        s += "\nClosed: " + t.outcome + " @ " + str.tostring(t.exitPx, format.mintick) + " · " + (r >= 0 ? "+" : "") + str.tostring(r, "0.0") + "R"
     s
 
 // ───── state
@@ -211,6 +225,11 @@ var int    pIdx  = 0
 var float  pExt  = na
 
 var Trade tr = na
+
+// running stats over the loaded history (closed trades)
+var int   stTrades = 0
+var int   stTp1    = 0
+var float stR      = 0.0
 
 bool buySig  = false
 bool sellSig = false
@@ -268,6 +287,11 @@ if okTf and barstate.isconfirmed
                         tr.trailIdx := bar_index
                 if bar_index - tr.entryIdx >= maxHold
                     closeTrade(tr, "time exit", close)
+
+    if not na(tr) and not tr.isOpen and tr.exitIdx == bar_index
+        stTrades += 1
+        stTp1    += hitCount(tr) > 0 ? 1 : 0
+        stR      += tradeR(tr)
 
     // sweeps of live, untaken levels
     float  swLo  = na
@@ -328,6 +352,15 @@ alertcondition(buySig, "SSZ Buy", "Session Sweep Zones: BUY {{ticker}} @ {{close
 alertcondition(sellSig, "SSZ Sell", "Session Sweep Zones: SELL {{ticker}} @ {{close}}")
 
 // ───── drawing: everything is deleted and rebuilt on the last bar
+// visible bar range, used to size the label room from the zoom when it is automatic
+var int visL = na
+var int visR = na
+if labelGap == 0
+    if na(visL) and time >= chart.left_visible_bar_time
+        visL := bar_index
+    if time <= chart.right_visible_bar_time
+        visR := bar_index
+
 var array<line>  gLines  = array.new<line>()
 var array<box>   gBoxes  = array.new<box>()
 var array<label> gLabels = array.new<label>()
@@ -344,12 +377,51 @@ clearDrawings() =>
     gLabels.clear()
     true
 
-tag(int x, float y, string txt, color col, string tip) =>
-    gLabels.push(label.new(x, y, txt, style = label.style_label_left, color = color(na), textcolor = col, size = size.small, tooltip = tip))
+tag(int x, float y, string txt, color col, string sz, string tip) =>
+    gLabels.push(label.new(x, y, txt, style = label.style_label_left, color = color(na), textcolor = col, size = sz, tooltip = tip))
     true
 
-marker(int x, int dir, color col, string tip) =>
-    gLabels.push(label.new(x, na, "", yloc = dir == 1 ? yloc.belowbar : yloc.abovebar, style = dir == 1 ? label.style_triangleup : label.style_triangledown, color = col, size = size.tiny, tooltip = tip))
+// full trade: boxes, entry / SL / TP lines with short labels at the right end, and one BUY/SELL
+// banner hung on the SL line (outside the box, clear of the entry candles) that doubles as the SL label
+drawFull(Trade t, int x2, bool live) =>
+    int    x1    = t.entryIdx
+    float  lastP = t.tp.last()
+    bool   moved = live and t.trailIdx >= 0 and t.trail != t.sl
+    string sz    = live ? size.small : size.tiny
+    gBoxes.push(box.new(x1, math.max(t.entry, lastP), x2, math.min(t.entry, lastP), border_color = color(na), bgcolor = color.new(bullCol, live ? 90 : 94)))
+    gBoxes.push(box.new(x1, math.max(t.entry, t.sl), x2, math.min(t.entry, t.sl), border_color = color(na), bgcolor = color.new(bearCol, live ? 86 : 92)))
+    gLines.push(line.new(x1, t.entry, x2, t.entry, color = color.new(color.gray, live ? 10 : 45)))
+    gLines.push(line.new(x1, t.sl, x2, t.sl, color = color.new(bearCol, moved ? 60 : live ? 0 : 35)))
+    if moved
+        gLines.push(line.new(t.trailIdx, t.trail, x2, t.trail, color = color.new(color.yellow, 25), style = line.style_dotted, width = 2))
+    tag(x2, t.entry, "ENTRY" + (live ? " " + str.tostring(t.entry, format.mintick) : "") + (moved and t.trail == t.entry ? " · stop" : ""), color.new(color.gray, live ? 0 : 30), sz, t.why + " · " + str.tostring(t.entry, format.mintick))
+    if not showBanner   // with a banner, the banner hangs on the SL line and carries its label
+        tag(x2, t.sl, "SL" + (live ? " " + str.tostring(t.sl, format.mintick) : ""), color.new(bearCol, moved ? 50 : live ? 0 : 25), sz, str.tostring(t.sl, format.mintick))
+    for k = 0 to t.tp.size() - 1
+        float p = t.tp.get(k)
+        bool  h = t.hit.get(k)
+        gLines.push(line.new(x1, p, x2, p, color = color.new(bullCol, h ? 0 : live ? 30 : 50), style = h or live ? line.style_solid : line.style_dashed))
+        string txt = "TP" + str.tostring(k + 1) + (live ? " " + str.tostring(p, format.mintick) : "") + " · " + t.src.get(k) + (h ? " ✓" : "") + (moved and t.trail == p ? " · stop" : "")
+        tag(x2, p, txt, color.new(bullCol, h or live ? 0 : 35), sz, str.tostring(p, format.mintick))
+    if showBanner
+        // hangs off the stop-side corner of the box, which is clear of the entry candles
+        // (the open trade's banner ends at the right edge and extends left, so it never runs off the chart)
+        string bTxt = (t.dir == 1 ? "▲ BUY · " : "▼ SELL · ") + t.why + (live ? " · SL " + str.tostring(t.sl, format.mintick) : "")
+        string bSty = live ? (t.dir == 1 ? label.style_label_upper_right : label.style_label_lower_right) : (t.dir == 1 ? label.style_label_upper_left : label.style_label_lower_left)
+        gLabels.push(label.new(live ? x2 : x1, t.sl, bTxt, style = bSty, color = color.new(t.dir == 1 ? bullCol : bearCol, live ? 10 : 40), textcolor = color.new(color.white, live ? 0 : 20), size = sz, tooltip = planText(t)))
+    true
+
+// older trade: faded risk box, reward box up to the furthest target reached, tiny result tag
+drawCompact(Trade t) =>
+    int hits = hitCount(t)
+    int xe   = math.max(t.exitIdx, t.entryIdx + 1)
+    gBoxes.push(box.new(t.entryIdx, math.max(t.entry, t.sl), xe, math.min(t.entry, t.sl), border_color = color(na), bgcolor = color.new(bearCol, hits > 0 ? 93 : 85)))
+    if hits > 0
+        float best = t.tp.get(hits - 1)
+        gBoxes.push(box.new(t.entryIdx, math.max(t.entry, best), xe, math.min(t.entry, best), border_color = color(na), bgcolor = color.new(bullCol, 84)))
+    string res  = hits > 0 ? "TP" + str.tostring(hits) : t.outcome == "time exit" ? "time" : "SL"
+    color  rCol = hits > 0 ? bullCol : t.outcome == "time exit" ? color.gray : bearCol
+    gLabels.push(label.new(t.entryIdx, t.sl, (t.dir == 1 ? "▲ " : "▼ ") + res, style = t.dir == 1 ? label.style_label_upper_left : label.style_label_lower_left, color = color(na), textcolor = rCol, size = size.tiny, tooltip = planText(t)))
     true
 
 if barstate.islast
@@ -359,50 +431,37 @@ if barstate.islast
         float a    = nz(atrV, high - low)
         array<float> busy = array.new<float>()   // prices the open trade already labels
 
-        // past trades: faded boxes + one tiny result tag each, oldest first so newer ones sit on top
-        int nPast  = past.size()
-        int nFirst = math.max(0, nPast - pastCount - (not na(tr) and tr.isOpen ? 1 : 0))
-        if pastCount > 0 and nPast > 0
-            for j = nFirst to nPast - 1
-                Trade pt = past.get(j)
-                if not pt.isOpen and pt.entryIdx > bar_index - 4999
-                    int   hits = hitCount(pt)
-                    int   xe   = math.max(pt.exitIdx, pt.entryIdx + 1)
-                    gBoxes.push(box.new(pt.entryIdx, math.max(pt.entry, pt.sl), xe, math.min(pt.entry, pt.sl), border_color = color(na), bgcolor = color.new(bearCol, hits > 0 ? 93 : 85)))
-                    if hits > 0
-                        float best = pt.tp.get(hits - 1)
-                        gBoxes.push(box.new(pt.entryIdx, math.max(pt.entry, best), xe, math.min(pt.entry, best), border_color = color(na), bgcolor = color.new(bullCol, 84)))
-                    string res  = hits > 0 ? "TP" + str.tostring(hits) : pt.outcome == "time exit" ? "time" : "SL"
-                    color  rCol = hits > 0 ? bullCol : pt.outcome == "time exit" ? color.gray : bearCol
-                    // tag hangs off the stop-side corner of the box, which is clear of the entry candles
-                    gLabels.push(label.new(pt.entryIdx, pt.sl, (pt.dir == 1 ? "▲ " : "▼ ") + res, style = pt.dir == 1 ? label.style_label_upper_left : label.style_label_lower_left, color = color(na), textcolor = rCol, size = size.tiny, tooltip = planText(pt)))
+        // newest first: the open trade, then up to fullCount trades in full (only when their labels
+        // have room before the next trade starts), the rest as up to pastCount small boxes
+        int gapBars = labelGap > 0 ? labelGap : na(visL) or na(visR) ? 12 : math.max(4, int((visR - visL + 1) / 12.0))
+        int nFull   = 0
+        int nSmall  = 0
+        int nextX   = na
+        if past.size() > 0
+            for j = past.size() - 1 to 0
+                Trade t = past.get(j)
+                if t.entryIdx <= bar_index - 4999
+                    break
+                if t.isOpen
+                    drawFull(t, xEnd, true)
+                    busy.push(t.entry)
+                    busy.push(t.sl)
+                    for p in t.tp
+                        busy.push(p)
+                else
+                    int  x2   = math.max(t.exitIdx, t.entryIdx + 3)
+                    bool room = na(nextX) or x2 + gapBars <= nextX
+                    if nFull < fullCount and room
+                        drawFull(t, x2, false)
+                        nFull += 1
+                    else if nSmall < pastCount
+                        drawCompact(t)
+                        nSmall += 1
+                    if nFull >= fullCount and nSmall >= pastCount
+                        break
+                nextX := t.entryIdx   // every trade limits the label room of the one before it
 
-        // the open trade: full lines and right-edge labels
-        if not na(tr) and tr.isOpen
-            int   x1    = tr.entryIdx
-            int   x2    = xEnd
-            float lastP = tr.tp.last()
-            bool  moved = tr.trailIdx >= 0 and tr.trail != tr.sl
-            gBoxes.push(box.new(x1, math.max(tr.entry, lastP), x2, math.min(tr.entry, lastP), border_color = color(na), bgcolor = color.new(bullCol, 90)))
-            gBoxes.push(box.new(x1, math.max(tr.entry, tr.sl), x2, math.min(tr.entry, tr.sl), border_color = color(na), bgcolor = color.new(bearCol, 86)))
-            gLines.push(line.new(x1, tr.entry, x2, tr.entry, color = color.new(color.gray, 10)))
-            gLines.push(line.new(x1, tr.sl, x2, tr.sl, color = color.new(bearCol, moved ? 60 : 0)))
-            if moved
-                gLines.push(line.new(tr.trailIdx, tr.trail, x2, tr.trail, color = color.new(color.yellow, 25), style = line.style_dotted, width = 2))
-            marker(x1, tr.dir, tr.dir == 1 ? bullCol : bearCol, planText(tr))
-            string onStop = " · stop"
-            tag(x2, tr.entry, "ENTRY" + (moved and tr.trail == tr.entry ? onStop : ""), color.gray, tr.why + " · " + str.tostring(tr.entry, format.mintick))
-            tag(x2, tr.sl, "SL", color.new(bearCol, moved ? 50 : 0), str.tostring(tr.sl, format.mintick))
-            busy.push(tr.entry)
-            busy.push(tr.sl)
-            for k = 0 to tr.tp.size() - 1
-                float tpx = tr.tp.get(k)
-                bool  h   = tr.hit.get(k)
-                gLines.push(line.new(x1, tpx, x2, tpx, color = color.new(bullCol, h ? 0 : 35), width = h ? 2 : 1))
-                tag(x2, tpx, "TP" + str.tostring(k + 1) + (h ? " ✓" : "") + (moved and tr.trail == tpx ? onStop : ""), bullCol, tr.src.get(k) + " · " + str.tostring(tpx, format.mintick))
-                busy.push(tpx)
-
-        // untaken levels, merged when close together, skipped where the trade already has a line
+        // untaken levels, merged when close together, skipped where the open trade already has a line
         if showLevels
             array<float> px  = array.new<float>()
             array<int>   idx = array.new<int>()
@@ -431,30 +490,35 @@ if barstate.islast
                             covered := true
                     if not covered
                         gLines.push(line.new(math.max(x1, bar_index - 4999), head.price, xEnd, head.price, color = color.new(levelCol, 40), style = line.style_dashed))
-                        tag(xEnd, head.price, names, color.new(levelCol, 0), str.tostring(head.price, format.mintick))
+                        tag(xEnd, head.price, names, levelCol, size.small, str.tostring(head.price, format.mintick))
                     k := j
 
-        // today's Asia range (optional)
+        // today's Asia range
         if showAsiaBox and sA.startIdx >= dayStart and (sA.active or sA.endIdx >= sA.startIdx)
             int xe = sA.active ? bar_index : sA.endIdx
             gBoxes.push(box.new(sA.startIdx, sA.hi, xe, sA.lo, border_color = color.new(asiaCol, 70), bgcolor = color.new(asiaCol, 93), text = "ASIA", text_color = color.new(asiaCol, 30), text_size = size.tiny, text_halign = text.align_left, text_valign = text.align_top))
 
-// ───── status table (no running tallies)
-var table tb = table.new(position.top_right, 2, 2, bgcolor = color.new(#131722, 15), frame_color = color.new(#2a2e39, 0), frame_width = 1)
+// ───── stats table
+var table tb = table.new(position.top_right, 2, 4, bgcolor = color.new(#131722, 15), frame_color = color.new(#2a2e39, 0), frame_width = 1, border_color = color.new(#2a2e39, 0), border_width = 1)
 if barstate.islast and showTable
-    table.clear(tb, 0, 0, 1, 1)
+    table.clear(tb, 0, 0, 1, 3)
     string state = "Waiting for sweep"
     color  stCol = color.gray
     if not okTf
         state := "Use 1h or lower"
     else if not na(tr) and tr.isOpen
-        state := (tr.dir == 1 ? "Long · " : "Short · ") + str.tostring(hitCount(tr)) + "/" + str.tostring(tr.tp.size()) + " TP"
+        state := (tr.dir == 1 ? "LONG " : "SHORT ") + str.tostring(hitCount(tr)) + "/" + str.tostring(tr.tp.size()) + " TP"
         stCol := tr.dir == 1 ? bullCol : bearCol
     else if pDir != 0
         state := "Watching " + pName + " reclaim"
         stCol := color.silver
-    string sessName = inAsia ? "Asia" : inLdn ? "London" : inNy ? "NY AM" : "Off-session"
-    table.cell(tb, 0, 0, "Setup", text_color = color.gray, text_size = size.small, text_halign = text.align_left)
+    string pct = stTrades > 0 ? str.tostring(math.round(100.0 * stTp1 / stTrades)) + "%" : "–"
+    string rTx = (stR >= 0 ? "+" : "") + str.tostring(stR, "0.0")
+    table.cell(tb, 0, 0, "State", text_color = color.gray, text_size = size.small, text_halign = text.align_left)
     table.cell(tb, 1, 0, state, text_color = stCol, text_size = size.small, text_halign = text.align_left)
-    table.cell(tb, 0, 1, "Session", text_color = color.gray, text_size = size.small, text_halign = text.align_left)
-    table.cell(tb, 1, 1, sessName, text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 0, 1, "Trades", text_color = color.gray, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 1, str.tostring(stTrades), text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 0, 2, "Reached TP1", text_color = color.gray, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 2, pct, text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 0, 3, "Total R", text_color = color.gray, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 3, rTx, text_color = stR >= 0 ? bullCol : bearCol, text_size = size.small, text_halign = text.align_left, tooltip = "Closed trades on the loaded history. Each target hit closes an equal share; the rest exits at the stop, trail or time exit.")
