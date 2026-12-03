@@ -4,8 +4,30 @@ import { TF_MS } from '../data'
 import { ChartEngine, type LegendData } from '../engine/chart'
 import type { Drawing, DrawingTool } from '../engine/drawings'
 import { formatCompact, formatPrice } from '../engine/utils'
+import { indicatorById } from '../indicators'
+import { getSettings, subscribeSettings } from '../indicators/settings'
 
 const HISTORY_CHUNK = 500
+const HTF_LIMIT = 1000
+const HTF_REFRESH_MS = 10 * 60_000
+
+/** Re-render whenever any indicator setting changes. */
+function useSettingsVersion(): number {
+  const [v, setV] = useState(0)
+  useEffect(() => subscribeSettings(() => setV((x) => x + 1)), [])
+  return v
+}
+
+/** Higher timeframes the active indicators want for this chart timeframe. */
+function neededHtf(ids: string[], tf: Timeframe): Timeframe[] {
+  const out = new Set<Timeframe>()
+  for (const id of ids) {
+    const def = indicatorById(id)
+    if (!def?.htf) continue
+    for (const h of def.htf(getSettings(def), TF_MS[tf])) if (TF_MS[h] > TF_MS[tf]) out.add(h)
+  }
+  return [...out].sort()
+}
 
 function drawingsKey(adapterId: string, symbol: string): string {
   return `kcharts:drawings:${adapterId}:${symbol}`
@@ -125,6 +147,36 @@ export function ChartView({
   useEffect(() => {
     engineRef.current?.setIndicators(indicators)
   }, [indicators])
+
+  const settingsVersion = useSettingsVersion()
+  useEffect(() => {
+    if (settingsVersion > 0) engineRef.current?.refreshIndicators()
+  }, [settingsVersion])
+
+  // higher-timeframe candles for indicators (zones / bias), refreshed periodically
+  const htfKey = neededHtf(indicators, tf).join(',')
+  useEffect(() => {
+    if (!htfKey) return
+    let cancelled = false
+    const load = () => {
+      for (const h of htfKey.split(',') as Timeframe[]) {
+        adapter
+          .fetchCandles(symbol, h, HTF_LIMIT)
+          .then((c) => {
+            if (!cancelled) engineRef.current?.setHtf(symbol, h, c)
+          })
+          .catch(() => {
+            /* zones fall back to candles aggregated from the chart itself */
+          })
+      }
+    }
+    load()
+    const timer = setInterval(load, HTF_REFRESH_MS)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [adapter, symbol, tf, htfKey])
 
   useEffect(() => {
     engineRef.current?.setTool(active ? tool : 'cursor')

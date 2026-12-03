@@ -1,5 +1,12 @@
-import type { Candle } from '../data/types'
-import { indicatorById, type IndicatorDef, type IndicatorResult, type IndicatorShape } from '../indicators'
+import type { Candle, Timeframe } from '../data/types'
+import {
+  indicatorById,
+  type IndicatorDef,
+  type IndicatorResult,
+  type IndicatorShape,
+  type PanelRow,
+} from '../indicators'
+import { getSettings } from '../indicators/settings'
 import {
   DEFAULT_COLOR,
   hitTestDrawing,
@@ -80,6 +87,8 @@ export class ChartEngine {
 
   private indicators: ActiveInd[] = []
   private indicatorIds: string[] = []
+  /** higher-timeframe candles for indicators, keyed "symbol|tf" */
+  private htfData = new Map<string, Candle[]>()
 
   private drawings: Drawing[] = []
   private selectedId: string | null = null
@@ -138,7 +147,7 @@ export class ChartEngine {
     this.candles = candles
     this.tfMs = tfMs
     this.symbol = symbol
-    this.rightIndex = candles.length - 1 + RIGHT_OFFSET_BARS
+    this.rightIndex = candles.length - 1 + this.rightOffset()
     this.loadMoreArmed = true
     this.recomputeIndicators()
     this.requestRender()
@@ -178,7 +187,25 @@ export class ChartEngine {
   }
 
   setIndicators(ids: string[]): void {
+    const atEnd = this.candles.length > 0 && this.rightIndex >= this.candles.length - 1
     this.indicatorIds = ids
+    if (atEnd) this.rightIndex = this.candles.length - 1 + this.rightOffset()
+    this.recomputeIndicators()
+    this.requestRender()
+    this.emitLegend()
+  }
+
+  /** Higher-timeframe candles for indicators; ignored if the chart has moved to another symbol. */
+  setHtf(symbol: string, tf: Timeframe, candles: Candle[]): void {
+    this.htfData.set(`${symbol}|${tf}`, candles)
+    if (symbol !== this.symbol) return
+    this.recomputeIndicators()
+    this.requestRender()
+    this.emitLegend()
+  }
+
+  /** Re-run indicators after their settings changed. */
+  refreshIndicators(): void {
     this.recomputeIndicators()
     this.requestRender()
     this.emitLegend()
@@ -214,15 +241,41 @@ export class ChartEngine {
 
   resetView = (): void => {
     this.barSpacing = DEFAULT_BAR_SPACING
-    this.rightIndex = this.candles.length - 1 + RIGHT_OFFSET_BARS
+    this.rightIndex = this.candles.length - 1 + this.rightOffset()
     this.requestRender()
   }
 
+  /** Empty bars right of the last candle: the default, or more if an indicator asks for it. */
+  private rightOffset(): number {
+    let m = RIGHT_OFFSET_BARS
+    for (const id of this.indicatorIds) {
+      const def = indicatorById(id)
+      if (def?.rightMargin) m = Math.max(m, def.rightMargin(getSettings(def)))
+    }
+    return m
+  }
+
   private recomputeIndicators(): void {
+    const htf: Partial<Record<Timeframe, Candle[]>> = {}
+    for (const [key, candles] of this.htfData) {
+      const [sym, tf] = key.split('|')
+      if (sym === this.symbol) htf[tf as Timeframe] = candles
+    }
+    const now = Date.now()
     this.indicators = this.indicatorIds
       .map((id) => indicatorById(id))
       .filter((d): d is IndicatorDef => !!d)
-      .map((def) => ({ def, result: def.compute(this.candles) }))
+      .map((def) => {
+        try {
+          return {
+            def,
+            result: def.compute(this.candles, { tfMs: this.tfMs, symbol: this.symbol, now, settings: getSettings(def), htf }),
+          }
+        } catch (e) {
+          console.error(`indicator ${def.id} failed`, e)
+          return { def, result: { plots: [], legend: [{ color: COLORS.down, value: 'error' }] } }
+        }
+      })
   }
 
   // ------------------------------------------------------------- geometry
@@ -395,6 +448,10 @@ export class ChartEngine {
       if (sp) for (const d of this.drawings) renderDrawing(ctx, sp, d, d.id === this.selectedId)
     }
     this.drawPriceAxis(ctx, this.mainScale)
+    if (hasData) {
+      this.drawAxisTags(ctx, this.mainScale)
+      this.drawPanels(ctx)
+    }
 
     // ---- oscillator panes
     this.paneScales = []
@@ -564,8 +621,11 @@ export class ChartEngine {
     ctx.beginPath()
     ctx.rect(0, 0, this.plotW, s.bottom + 4)
     ctx.clip()
-    ctx.font = '10px system-ui, sans-serif'
     ctx.textBaseline = 'middle'
+
+    // geometry first; labels are collected and placed afterwards without overlaps
+    type Lbl = { text: string; x: number; y: number; align: CanvasTextAlign; color: string; priority: number; order: number }
+    const labels: Lbl[] = []
 
     for (const sh of shapes) {
       if (sh.type === 'box') {
@@ -583,12 +643,31 @@ export class ChartEngine {
         if (sh.stroke) {
           ctx.strokeStyle = sh.stroke
           ctx.lineWidth = 1
+          if (sh.dash) ctx.setLineDash(sh.dash)
           ctx.strokeRect(Math.round(cl) + 0.5, Math.round(yT) + 0.5, Math.round(cr - cl), Math.round(yB - yT))
+          ctx.setLineDash([])
         }
-        if (sh.label && cr - cl > 26 && yB - yT > 12) {
-          ctx.fillStyle = sh.labelColor ?? '#fff'
-          ctx.textAlign = 'left'
-          ctx.fillText(sh.label, cl + 3, (yT + yB) / 2)
+        if (sh.label && cr - cl > 26) {
+          const color = sh.labelColor ?? '#fff'
+          const priority = sh.priority ?? 0
+          if (sh.labelPos === 'right') {
+            // anchor to the part of the box that is actually on screen
+            const vt = Math.max(yT, s.top)
+            const vb = Math.min(yB, s.bottom)
+            let y = vb - vt >= 16 ? vt + 9 : yB < s.bottom - 12 ? yB + 8 : yT - 8
+            let text = sh.label
+            // box entirely outside the visible price range: pin the label to that edge with an arrow
+            if (yB <= s.top) {
+              y = s.top + 9
+              text += ' ↑'
+            } else if (yT >= s.bottom) {
+              y = s.bottom - 9
+              text += ' ↓'
+            }
+            labels.push({ text, x: cr - 5, y, align: 'right', color, priority, order: labels.length })
+          } else if (yB - yT > 12) {
+            labels.push({ text: sh.label, x: cl + 3, y: (yT + yB) / 2, align: 'left', color, priority, order: labels.length })
+          }
         }
       } else if (sh.type === 'line') {
         const ax = this.xForIndex(sh.x1)
@@ -606,21 +685,131 @@ export class ChartEngine {
         ctx.setLineDash([])
         ctx.lineWidth = 1
         if (sh.label) {
-          const lx = Math.min(this.plotW - 2, Math.max(ax, bx))
-          ctx.fillStyle = sh.labelColor ?? sh.color
-          ctx.textAlign = 'right'
-          ctx.fillText(sh.label, lx, y2 - 7)
+          const lx = Math.min(this.plotW - 3, Math.max(ax, bx))
+          labels.push({
+            text: sh.label,
+            x: lx,
+            y: y2 - 7,
+            align: 'right',
+            color: sh.labelColor ?? sh.color,
+            priority: sh.priority ?? 0,
+            order: labels.length,
+          })
         }
       } else {
         const x = this.xForIndex(sh.x)
         if (x < 0 || x > this.plotW) continue
         const y = this.yForPrice(sh.y, s)
+        ctx.font = sh.small ? '9px system-ui, sans-serif' : '10px system-ui, sans-serif'
         ctx.fillStyle = sh.color
         ctx.textAlign = 'center'
         ctx.textBaseline = sh.place === 'above' ? 'bottom' : 'top'
-        ctx.fillText(sh.text, x, sh.place === 'above' ? y - 5 : y + 5)
+        ctx.fillText(sh.text, x, sh.place === 'above' ? y - 4 : y + 4)
         ctx.textBaseline = 'middle'
       }
+    }
+
+    // ---- label placement: higher priority first, nudge up/down, drop if no room
+    ctx.font = '10px system-ui, sans-serif'
+    // dashboards are drawn on top later: treat their area as taken
+    const placed: { l: number; r: number; t: number; b: number }[] = this.layoutPanels(ctx).map((p) => ({
+      l: p.x - 4,
+      r: p.x + p.w + 4,
+      t: p.y - 4,
+      b: p.y + p.h + 4,
+    }))
+    ctx.font = '10px system-ui, sans-serif'
+    const H = 12
+    const hits = (r: { l: number; r: number; t: number; b: number }) =>
+      placed.some((p) => r.l < p.r && r.r > p.l && r.t < p.b && r.b > p.t)
+    labels.sort((a, b) => b.priority - a.priority || a.order - b.order)
+    // right-aligned labels may also slide left of a dashboard that covers them
+    const panelLeft = placed.length ? Math.min(...placed.map((p) => p.l)) : Infinity
+    for (const lb of labels) {
+      const w = ctx.measureText(lb.text).width + 4
+      const xs = [lb.x]
+      if (lb.align === 'right' && lb.x > panelLeft) xs.push(panelLeft - 4)
+      let done = false
+      for (const x of xs) {
+        const l = lb.align === 'right' ? x - w : lb.align === 'center' ? x - w / 2 : x
+        for (const dy of [0, -H, H, -2 * H, 2 * H]) {
+          const y = lb.y + dy
+          const rect = { l, r: l + w, t: y - H / 2, b: y + H / 2 }
+          if (rect.t < s.top - 6 || rect.b > s.bottom + 4 || hits(rect)) continue
+          placed.push(rect)
+          ctx.fillStyle = lb.color
+          ctx.textAlign = lb.align
+          ctx.fillText(lb.text, lb.align === 'right' ? x - 2 : x, y)
+          done = true
+          break
+        }
+        if (done) break
+      }
+    }
+    ctx.restore()
+  }
+
+  /** Price tags on the axis for indicator lines that ask for one (spread so they never overlap). */
+  private drawAxisTags(ctx: CanvasRenderingContext2D, s: PaneScale): void {
+    const tags: { y: number; price: number; bg: string }[] = []
+    for (const a of this.indicators) {
+      if (a.def.kind !== 'overlay') continue
+      for (const sh of a.result.shapes ?? []) {
+        if (sh.type !== 'line' || !sh.axisTag) continue
+        const y = this.yForPrice(sh.y2, s)
+        if (y < s.top || y > s.bottom) continue
+        tags.push({ y, price: sh.y2, bg: sh.axisTag })
+      }
+    }
+    tags.sort((a, b) => a.y - b.y)
+    for (let i = 1; i < tags.length; i++) tags[i].y = Math.max(tags[i].y, tags[i - 1].y + 18)
+    for (const t of tags) this.axisLabel(ctx, t.y, formatPrice(t.price), t.bg, '#fff')
+  }
+
+  /** Geometry of the indicator dashboards, stacked in the top-right corner of the main pane. */
+  private layoutPanels(ctx: CanvasRenderingContext2D): { x: number; y: number; w: number; h: number; labelW: number; rows: PanelRow[] }[] {
+    const out: { x: number; y: number; w: number; h: number; labelW: number; rows: PanelRow[] }[] = []
+    ctx.save()
+    ctx.font = '11px system-ui, sans-serif'
+    let top = 10
+    for (const a of this.indicators) {
+      const rows = a.result.panel
+      if (!rows?.length) continue
+      const labelW = Math.max(...rows.map((r) => ctx.measureText(r.label).width)) + 16
+      const valueW = Math.max(...rows.map((r) => ctx.measureText(r.value).width)) + 14
+      const w = labelW + valueW
+      const h = rows.length * 20
+      out.push({ x: this.plotW - w - 10, y: top, w, h, labelW, rows })
+      top += h + 8
+    }
+    ctx.restore()
+    return out
+  }
+
+  private drawPanels(ctx: CanvasRenderingContext2D): void {
+    const panels = this.layoutPanels(ctx)
+    if (!panels.length) return
+    ctx.save()
+    ctx.font = '11px system-ui, sans-serif'
+    ctx.textBaseline = 'middle'
+    for (const { x, y: top, w, labelW, rows } of panels) {
+      const rowH = 20
+      ctx.fillStyle = 'rgba(18,23,32,0.88)'
+      ctx.fillRect(x, top, w, rows.length * rowH)
+      ctx.strokeStyle = 'rgba(255,255,255,0.08)'
+      ctx.strokeRect(x + 0.5, top + 0.5, w - 1, rows.length * rowH - 1)
+      rows.forEach((r, i) => {
+        const y = top + i * rowH + rowH / 2
+        if (i > 0) {
+          ctx.fillStyle = 'rgba(255,255,255,0.05)'
+          ctx.fillRect(x, top + i * rowH, w, 1)
+        }
+        ctx.textAlign = 'left'
+        ctx.fillStyle = COLORS.text
+        ctx.fillText(r.label, x + 8, y)
+        ctx.fillStyle = r.color ?? COLORS.textBright
+        ctx.fillText(r.value, x + labelW, y)
+      })
     }
     ctx.restore()
   }

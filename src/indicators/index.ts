@@ -1,6 +1,6 @@
-import type { Candle } from '../data/types'
+import type { Candle, Timeframe } from '../data/types'
 import { makeSmc } from './smc'
-import { makeSessionSweep } from './sessionSweep'
+import { makeZoneToZone } from './z2z'
 
 export type PlotStyle = 'line' | 'hist'
 
@@ -14,9 +14,13 @@ export interface Plot {
 
 /**
  * Free-form drawing primitives an indicator can emit, positioned in
- * (candle-index, price) space. `x` is a candle index; an `x2` of `null`
- * means "extend to the right edge of the chart". Rendered on the main pane
- * for overlay indicators (used by Phantom Flow SMC for zones / structure).
+ * (candle-index, price) space. `x` is a candle index (it may run past the last
+ * candle into the right margin); an `x2` of `null` means "extend to the right
+ * edge of the chart". Rendered on the main pane for overlay indicators.
+ *
+ * Labels are de-cluttered by the engine: when two labels would overlap, the
+ * one with the higher `priority` keeps its place and the other is nudged or
+ * dropped.
  */
 export interface ShapeBox {
   type: 'box'
@@ -26,8 +30,12 @@ export interface ShapeBox {
   yBottom: number
   fill: string
   stroke?: string
+  dash?: number[]
   label?: string
   labelColor?: string
+  /** where the label sits inside the box (default: left) */
+  labelPos?: 'left' | 'right'
+  priority?: number
 }
 
 export interface ShapeLine {
@@ -41,6 +49,9 @@ export interface ShapeLine {
   dash?: number[]
   label?: string
   labelColor?: string
+  priority?: number
+  /** show this price as a tag on the price axis (background colour) */
+  axisTag?: string
 }
 
 export interface ShapeMarker {
@@ -50,9 +61,17 @@ export interface ShapeMarker {
   text: string
   color: string
   place: 'above' | 'below'
+  /** smaller glyph, for unobtrusive history markers */
+  small?: boolean
 }
 
 export type IndicatorShape = ShapeBox | ShapeLine | ShapeMarker
+
+export interface PanelRow {
+  label: string
+  value: string
+  color?: string
+}
 
 export interface IndicatorResult {
   plots: Plot[]
@@ -66,6 +85,35 @@ export interface IndicatorResult {
   shapes?: IndicatorShape[]
   /** custom legend chips (used when an indicator has no numeric plots) */
   legend?: { color: string; value: string }[]
+  /** small dashboard drawn in the top-right corner of the main pane */
+  panel?: PanelRow[]
+}
+
+// ---------------------------------------------------------------- settings
+
+interface SettingBase {
+  key: string
+  label: string
+  group: string
+}
+
+export type SettingDef =
+  | (SettingBase & { type: 'bool'; default: boolean })
+  | (SettingBase & { type: 'number'; default: number; min?: number; max?: number; step?: number })
+  | (SettingBase & { type: 'select'; default: string; options: { value: string; label: string }[] })
+  | (SettingBase & { type: 'color'; default: string })
+
+export type SettingValues = Record<string, boolean | number | string>
+
+export interface IndicatorContext {
+  /** chart bar duration */
+  tfMs: number
+  symbol: string
+  /** wall clock, used to tell a still-forming last candle from a closed one */
+  now: number
+  settings: SettingValues
+  /** higher-timeframe candles the indicator asked for via `htf()` (may be missing) */
+  htf: Partial<Record<Timeframe, Candle[]>>
 }
 
 export interface IndicatorDef {
@@ -73,7 +121,13 @@ export interface IndicatorDef {
   /** display name incl. params, e.g. "RSI 14" */
   name: string
   kind: 'overlay' | 'pane'
-  compute(candles: Candle[]): IndicatorResult
+  /** user-adjustable settings (rendered by the settings dialog) */
+  settings?: SettingDef[]
+  /** higher timeframes this indicator wants fetched for the current settings */
+  htf?(settings: SettingValues, tfMs: number): Timeframe[]
+  /** empty bars to keep right of the last candle so right-edge drawings and labels have room */
+  rightMargin?(settings: SettingValues): number
+  compute(candles: Candle[], ctx: IndicatorContext): IndicatorResult
 }
 
 // ---------------------------------------------------------------- math
@@ -256,9 +310,17 @@ export const INDICATORS: IndicatorDef[] = [
     },
   },
   makeSmc(),
-  makeSessionSweep(),
+  makeZoneToZone(),
 ]
 
+/** ids that were renamed; old saved layouts keep working */
+const ALIASES: Record<string, string> = { sessionsweep: 'z2z' }
+
+export function canonicalIndicatorId(id: string): string {
+  return ALIASES[id] ?? id
+}
+
 export function indicatorById(id: string): IndicatorDef | undefined {
-  return INDICATORS.find((d) => d.id === id)
+  const real = ALIASES[id] ?? id
+  return INDICATORS.find((d) => d.id === real)
 }

@@ -1,0 +1,1457 @@
+//@version=6
+// ═════════════════════════════════════════════════════════════════════════════
+//  Zone-to-Zone Liquidity Suite [K]                         (Pine Script v6)
+//
+//  A clean zone-to-zone overlay for 1m–1H charts. Same rules as the KCharts
+//  overlay in src/indicators/z2z/.
+//
+//  • BUY / SELL ZONES — higher-timeframe (4H by default, optional 1H / Daily)
+//    supply & demand. Only the nearest buy zone below and sell zone above
+//    price are drawn, extended right so they are visible before price gets
+//    there.
+//      recipe: a displacement leg (≤3 same-colour HTF candles moving at least
+//      N × HTF ATR and closing strong) leaves a base (the last opposite
+//      candle). Demand = base high → lowest low of base..leg (supply
+//      mirrored), capped in height. The zone must have broken HTF structure
+//      (BOS, now or within N HTF bars) and/or have swept the previous swing,
+//      per "Zone must have". It is invalidated by a close beyond it (chart or
+//      HTF candle, configurable) or retired after N touches.
+//  • STRUCTURAL LEVELS — swing highs/lows, previous day high/low, Asia /
+//    London / NY AM (+ optional NY PM) highs/lows, HTF swing S/R, and the
+//    volume profile POC / VAH / VAL. Levels closer than X × ATR are merged.
+//    Longs and shorts use the same set.
+//  • ENTRY — Confirmed: liquidity sweep → reclaim → displacement candle →
+//    break of the minor swing (BOS/CHoCH). Aggressive: zone touch with a
+//    rejection candle, or a sweep followed by a rejection back through the
+//    level. Optional retest, HTF trend filter, zone proximity filter, one
+//    signal per liquidity event / zone visit.
+//  • TRADE PLAN — entry, stop and TP1–TP4 are frozen at confirmation.
+//    Targets are structural levels between entry and the opposite zone
+//    (BONUS). Fewer than four levels → fewer targets (fixed R:R only as an
+//    optional fallback). Configurable trailing stop.
+//  • FRVP — fixed range volume profile anchored to the trading day or the
+//    last major swing. TradingView exposes no taker buy/sell volume, so the
+//    buy/sell split is ESTIMATED (close location in the candle) or taken from
+//    1-minute intrabar up/down volume; the chart says which.
+//
+//  No repainting: the engine advances only on confirmed bars, HTF data is
+//  read from the previous closed HTF candle (lookahead_on with [1]), and
+//  every drawing is deleted and rebuilt on the last bar only, so nothing is
+//  left behind when a setup is replaced or the symbol/timeframe changes.
+//
+//  This is a transparent, configurable approximation of supply/demand and
+//  liquidity concepts — not a replica of any proprietary formula.
+// ═════════════════════════════════════════════════════════════════════════════
+indicator("Zone-to-Zone Liquidity Suite [K]", "Z2Z [K]", overlay = true, max_lines_count = 500, max_boxes_count = 500, max_labels_count = 500, max_bars_back = 5000)
+
+// ───────────────────────────────────────────────────────────────── inputs
+const string GZ = "Supply / demand zones"
+const string GL = "Structural levels"
+const string GS = "Session liquidity"
+const string GE = "Entry confirmation"
+const string GR = "Risk & targets"
+const string GT = "Trade display"
+const string GP = "Volume profile"
+const string GM = "Moving averages"
+const string GD = "Dashboard"
+
+zones4h          = input.bool(true, "4H zones", inline = "ztf", group = GZ)
+zones1h          = input.bool(false, "1H", inline = "ztf", group = GZ)
+zonesD           = input.bool(false, "Daily", inline = "ztf", group = GZ)
+zoneRequire      = input.string("Displacement + (BOS or sweep)", "Zone must have", options = ["Displacement + (BOS or sweep)", "Displacement + BOS", "Displacement only"], group = GZ)
+zoneDispAtr      = input.float(1.5, "Displacement leg ≥ (HTF ATR)", minval = 0.5, maxval = 5, step = 0.1, group = GZ)
+zoneBosBars      = input.int(6, "BOS must follow within (HTF bars)", minval = 1, maxval = 30, group = GZ)
+zoneMaxHeightAtr = input.float(0.8, "Max zone height (HTF ATR)", minval = 0.2, maxval = 3, step = 0.1, group = GZ)
+zoneInvalidation = input.string("Candle close beyond zone", "Invalidate on", options = ["Candle close beyond zone", "HTF candle close beyond zone", "Any trade beyond zone"], group = GZ)
+zoneBreakAtr     = input.float(0.1, "Break buffer (ATR)", minval = 0, maxval = 2, step = 0.05, group = GZ)
+zoneMaxTouches   = input.int(3, "Retire after touches (0 = never)", minval = 0, maxval = 10, group = GZ)
+zoneMaxDistAtr   = input.float(8.0, "Hide zones farther than (HTF ATR)", minval = 1, maxval = 50, step = 1, group = GZ)
+buyZoneCol       = input.color(color.new(#26a69a, 87), "Buy / sell zone fill", inline = "zc", group = GZ)
+sellZoneCol      = input.color(color.new(#ef5350, 87), "", inline = "zc", group = GZ)
+
+showLevels    = input.bool(true, "Show levels", group = GL)
+levelsPerSide = input.int(3, "Levels shown above / below price", minval = 1, maxval = 10, group = GL)
+mergeAtr      = input.float(0.6, "Merge levels closer than (ATR)", minval = 0, maxval = 5, step = 0.1, group = GL)
+swingStrength = input.int(6, "Swing strength (bars each side)", minval = 2, maxval = 30, group = GL)
+levelSwings   = input.bool(true, "Swing highs / lows", group = GL)
+levelHtf      = input.bool(true, "HTF support / resistance", group = GL)
+levelSessions = input.bool(true, "Session highs / lows", group = GL)
+levelPd       = input.bool(true, "Previous day high / low", group = GL)
+levelProfile  = input.bool(true, "POC / VAH / VAL as targets", group = GL)
+levelCol      = input.color(color.new(#b2b8c4, 55), "Level colour", group = GL)
+labelSpacing  = input.string("Adaptive to zoom", "Label spacing", options = ["Adaptive to zoom", "Fixed (ATR)"], group = GL, tooltip = "Adaptive keeps labels apart at any zoom level by measuring the visible price range. It makes the script recalculate when you scroll or zoom.")
+labelGapAtr   = input.float(0.4, "Fixed label gap (ATR)", minval = 0.05, maxval = 5, step = 0.05, group = GL)
+
+tz        = input.string("America/New_York", "Time zone (DST aware)", group = GS)
+asiaSess  = input.session("2000-0000:1234567", "Asia", group = GS)
+ldnSess   = input.session("0200-0500:1234567", "London", group = GS)
+nyamSess  = input.session("0930-1100:1234567", "NY AM", group = GS)
+nyPm      = input.bool(false, "NY PM session", inline = "pm", group = GS)
+nypmSess  = input.session("1330-1600:1234567", "", inline = "pm", group = GS)
+sessBoxes = input.bool(false, "Session range boxes (today)", group = GS)
+sessCol   = input.color(color.new(#ab47bc, 92), "Session box colour", group = GS)
+
+entryMode   = input.string("Confirmed", "Entry mode", options = ["Confirmed", "Aggressive"], group = GE, tooltip = "Confirmed: liquidity sweep → reclaim → displacement candle → BOS/CHoCH of the minor swing.\nAggressive: zone touch with a rejection candle, or a sweep followed by a rejection back through the level.")
+retestOn    = input.bool(false, "Wait for retest before entry", group = GE)
+requireZone = input.bool(true, "Require a valid zone nearby", group = GE)
+zoneProxAtr = input.float(1.0, "Zone proximity (ATR)", minval = 0, maxval = 10, step = 0.25, group = GE)
+htfFilter   = input.string("Off", "HTF trend filter", options = ["Off", "Not against HTF bias", "Only with HTF bias"], group = GE)
+biasTf      = input.string("4H", "HTF bias timeframe", options = ["1H", "4H", "D"], group = GE)
+minDispAtr  = input.float(1.0, "Min displacement candle (ATR)", minval = 0, maxval = 5, step = 0.1, group = GE)
+reclaimMin  = input.int(120, "Reclaim window (minutes)", minval = 5, maxval = 1440, step = 5, group = GE)
+confirmMin  = input.int(240, "Confirmation window (minutes)", minval = 5, maxval = 2880, step = 5, group = GE)
+retestMin   = input.int(180, "Retest window (minutes)", minval = 5, maxval = 2880, step = 5, group = GE)
+
+slBufferAtr  = input.float(0.2, "Stop buffer beyond sweep (ATR)", minval = 0, maxval = 3, step = 0.05, group = GR)
+minRiskAtr   = input.float(0.8, "Min stop distance (ATR)", minval = 0, maxval = 5, step = 0.1, group = GR)
+maxRiskAtr   = input.float(5.0, "Skip if stop wider than (ATR)", minval = 0.5, maxval = 20, step = 0.5, group = GR)
+maxTargets   = input.int(4, "Max targets (TP1–TP4)", minval = 1, maxval = 4, group = GR)
+minTpR       = input.float(0.6, "Nearest target at least (R)", minval = 0.1, maxval = 5, step = 0.1, group = GR)
+maxTpR       = input.float(12.0, "Ignore targets beyond (R)", minval = 2, maxval = 50, step = 1, group = GR)
+bonusZone    = input.bool(true, "BONUS = opposite zone", group = GR)
+rrFallback   = input.bool(false, "Fixed R:R fallback when no levels", group = GR)
+trailMode    = input.string("Step: TP1→entry, TP2→TP1…", "Trailing stop", options = ["Off", "Breakeven after TP1", "Step: TP1→entry, TP2→TP1…", "Step: TP2→entry, TP3→TP1…"], group = GR)
+cooldownBars = input.int(3, "Bars to wait after a trade", minval = 0, maxval = 100, group = GR)
+
+showHistory     = input.bool(false, "Show past setups as markers", group = GT)
+showChecks      = input.bool(true, "Target-hit checkmarks", group = GT)
+showTrail       = input.bool(true, "Trailing stop line", group = GT)
+axisTags        = input.bool(true, "Price tags on axis", group = GT)
+keepClosedHours = input.int(8, "Keep a closed setup visible for (hours)", minval = 0, maxval = 240, group = GT)
+setupExtendBars = input.int(10, "Extend live setup right (bars)", minval = 2, maxval = 60, group = GT)
+bullCol         = input.color(#26a69a, "Long / short / bonus", inline = "tc", group = GT)
+bearCol         = input.color(#ef5350, "", inline = "tc", group = GT)
+bonusCol        = input.color(#e0a84f, "", inline = "tc", group = GT)
+
+profileOn      = input.bool(true, "Fixed range volume profile", group = GP)
+profileAnchor  = input.string("Auto (day ≤15m, swing above)", "Anchor", options = ["Auto (day ≤15m, swing above)", "Current trading day", "Last confirmed major swing", "Fixed lookback"], group = GP)
+profileBars    = input.int(200, "Lookback bars (fixed mode)", minval = 20, maxval = 2000, step = 10, group = GP)
+profileRows    = input.int(24, "Rows", minval = 6, maxval = 80, group = GP)
+profileWidth   = input.int(30, "Width (% of range)", minval = 5, maxval = 100, step = 5, group = GP)
+profileOpacity = input.int(35, "Opacity (%)", minval = 5, maxval = 100, step = 5, group = GP)
+profileVa      = input.int(70, "Value area (%)", minval = 50, maxval = 95, group = GP)
+profileSplit   = input.string("Estimated (close location)", "Buy / sell split", options = ["Estimated (close location)", "Intrabar up/down volume (1m)"], group = GP, tooltip = "TradingView has no taker buy/sell volume. 'Estimated' splits each candle's volume by where it closed in its range; 'Intrabar' classifies 1-minute candles as up or down volume. The profile caption shows which one is in use.")
+
+ema9On   = input.bool(false, "EMA 9", inline = "e9", group = GM)
+ema9Col  = input.color(#5c9ded, "", inline = "e9", group = GM)
+ema21On  = input.bool(false, "EMA 21", inline = "e21", group = GM)
+ema21Col = input.color(#e0a84f, "", inline = "e21", group = GM)
+ema50On  = input.bool(false, "EMA 50", inline = "e50", group = GM)
+ema50Col = input.color(#b07fd8, "", inline = "e50", group = GM)
+ema200On = input.bool(false, "EMA 200", inline = "e200", group = GM)
+ema200Col= input.color(#d86a6a, "", inline = "e200", group = GM)
+
+dashOn  = input.bool(true, "Show dashboard", group = GD)
+dashPos = input.string("Top right", "Position", options = ["Top right", "Bottom right", "Top left", "Bottom left"], group = GD)
+
+// ───────────────────────────────────────────────────────────────── derived
+const int SRC_PD    = 0
+const int SRC_SESS  = 1
+const int SRC_SWING = 2
+const int SRC_HTF   = 3
+const int SRC_PROF  = 4
+const int KEEP_SWINGS = 6
+const int KEEP_HTF    = 4
+
+int  tfSec         = timeframe.in_seconds()
+int  tfMs          = tfSec * 1000
+bool supported     = tfSec <= 3600
+int  reqMode       = zoneRequire == "Displacement + (BOS or sweep)" ? 0 : zoneRequire == "Displacement + BOS" ? 1 : 2
+int  invMode       = zoneInvalidation == "Candle close beyond zone" ? 0 : zoneInvalidation == "HTF candle close beyond zone" ? 1 : 2
+bool confirmedMode = entryMode == "Confirmed"
+int  htfMode       = htfFilter == "Off" ? 0 : htfFilter == "Not against HTF bias" ? 1 : 2
+int  trailMd       = trailMode == "Off" ? 0 : trailMode == "Breakeven after TP1" ? 1 : trailMode == "Step: TP1→entry, TP2→TP1…" ? 2 : 3
+int  anchorMd      = profileAnchor == "Auto (day ≤15m, swing above)" ? 0 : profileAnchor == "Current trading day" ? 1 : profileAnchor == "Last confirmed major swing" ? 2 : 3
+bool adaptiveGap   = labelSpacing == "Adaptive to zoom"
+int  reclaimBars   = math.max(1, math.ceil(reclaimMin * 60.0 / tfSec))
+int  confirmBars   = math.max(1, math.ceil(confirmMin * 60.0 / tfSec))
+int  retestBars    = math.max(1, math.ceil(retestMin * 60.0 / tfSec))
+color levelTxtCol  = color.new(color.rgb(color.r(levelCol), color.g(levelCol), color.b(levelCol)), 10)
+color mutedCol     = color.new(#8b93a3, 0)
+
+// ───────────────────────────────────────────────────────────────── series
+float atrRaw = ta.atr(14)
+float atrV   = na(atrRaw) ? high - low : atrRaw
+float prevHigh = high[1]
+float prevLow  = low[1]
+float e9   = ta.ema(close, 9)
+float e21  = ta.ema(close, 21)
+float e50  = ta.ema(close, 50)
+float e200 = ta.ema(close, 200)
+
+// New York clock: minute of day and trading day (rolls at 18:00 local, DST aware)
+int localMin = math.floor(timestamp("UTC", year(time, tz), month(time, tz), dayofmonth(time, tz), hour(time, tz), minute(time, tz)) / 60000.0)
+int tradeDay = math.floor((localMin - 1080) / 1440.0)
+bool inAsia = not na(time(timeframe.period, asiaSess, tz))
+bool inLdn  = not na(time(timeframe.period, ldnSess, tz))
+bool inNyam = not na(time(timeframe.period, nyamSess, tz))
+bool inNypm = nyPm and not na(time(timeframe.period, nypmSess, tz))
+
+// Pivot at bar [L]: strictly above the L bars before it, not below the L after it
+pivotHi(int L) =>
+    bool ok = bar_index >= 2 * L
+    if ok
+        for k = 1 to L
+            if not (high[L] > high[L + k] and high[L] >= high[L - k])
+                ok := false
+                break
+    ok
+pivotLo(int L) =>
+    bool ok = bar_index >= 2 * L
+    if ok
+        for k = 1 to L
+            if not (low[L] < low[L + k] and low[L] <= low[L - k])
+                ok := false
+                break
+    ok
+bool majHi = pivotHi(swingStrength)
+bool majLo = pivotLo(swingStrength)
+bool minHi = pivotHi(2)
+bool minLo = pivotLo(2)
+
+// Buy share of each candle's volume, for the profile split
+bool  intrabar = profileSplit == "Intrabar up/down volume (1m)" and tfSec > 60
+float buyShare = high > low ? (close - low) / (high - low) : 0.5
+if intrabar
+    [ltfUp, ltfAll] = request.security_lower_tf(syminfo.tickerid, "1", [close > open ? volume : close < open ? 0.0 : volume * 0.5, volume])
+    float ltfTot = ltfAll.size() > 0 ? ltfAll.sum() : 0.0
+    if ltfTot > 0
+        buyShare := ltfUp.sum() / ltfTot
+
+// Previous CLOSED higher-timeframe candle — never the one still forming
+[o60, h60, l60, c60, t60]     = request.security(syminfo.tickerid, "60", [open[1], high[1], low[1], close[1], time[1]], lookahead = barmerge.lookahead_on)
+[o240, h240, l240, c240, t240] = request.security(syminfo.tickerid, "240", [open[1], high[1], low[1], close[1], time[1]], lookahead = barmerge.lookahead_on)
+[oD, hD, lD, cD, tD]          = request.security(syminfo.tickerid, "D", [open[1], high[1], low[1], close[1], time[1]], lookahead = barmerge.lookahead_on)
+
+// ───────────────────────────────────────────────────────────────── types
+type Zone
+    int    dir
+    float  top
+    float  bottom
+    int    originTime
+    string tf
+    string reason
+    int    readyJ      = -1
+    int    activeFrom  = 0
+    bool   htfBroken   = false
+    bool   broken      = false
+    bool   retired     = false
+    int    touches     = 0
+    int    signalTouch = -1
+
+type Pend
+    Zone  z
+    float ref
+    int   expires
+
+type Htf
+    string tag
+    int    sec
+    bool   zonesOn
+    bool   isBias
+    bool   used
+    int    lastT
+    array<float> o
+    array<float> h
+    array<float> l
+    array<float> c
+    array<int>   t
+    float  atr       = 0.0
+    array<int>   shIdx
+    array<float> shPx
+    array<int>   slIdx
+    array<float> slPx
+    bool   crossedH  = true
+    bool   crossedL  = true
+    int    trend     = 0
+    int    lastBullK = -1
+    int    lastBearK = -1
+    array<Pend>  pending
+    array<Zone>  alive
+
+type Level
+    float  price
+    int    kind
+    int    src
+    string name
+    float  score
+    int    originT
+    int    liveFrom
+    bool   taken = false
+
+type MLevel
+    float  price
+    array<string> names
+    float  score
+    int    originT
+    bool   dashed
+
+type Setup
+    int    id
+    int    dir
+    string trigger
+    int    confirmIdx
+    int    fillIdx
+    int    expiresIdx
+    float  entry
+    float  stop
+    float  trail
+    int    trailIdx
+    float  risk
+    array<float>  tp
+    array<string> tpLabel
+    array<string> tpName
+    array<bool>   tpBonus
+    array<int>    tpHit
+    int    status = 0
+    int    exitIdx = -1
+    string outcome = ""
+
+type Watch
+    int   dir
+    Level lvl
+    float extreme
+    int   start
+    bool  reclaimed = false
+    bool  disp = false
+    float bos
+    Zone  zone
+
+type RSweep
+    Level lvl
+    float extreme
+    int   idx
+
+type Profile
+    int   frm
+    int   toIdx
+    float lo
+    float hi
+    float rowH
+    array<float> buy
+    array<float> sell
+    int   pocRow
+    float poc
+    float vah
+    float val
+    int   vaLo
+    int   vaHi
+
+type Sess
+    string label
+    float  hi
+    float  lo
+    int    hiT
+    int    loT
+    int    startIdx
+    int    endIdx
+    bool   seen = false
+    bool   active = false
+
+type Eng
+    Setup active
+    int   cooldownUntil = -1
+    bool  canTrade = false
+    int   htfBias = 0
+    int   dayStartIdx = 0
+    int   prevDayStartIdx = 0
+    int   seq = 0
+
+type Lbl
+    float  price
+    string txt
+    color  col
+    int    pri
+    int    x
+    string tip = ""
+
+// ───────────────────────────────────────────────────────────────── state
+var Eng            E       = Eng.new()
+var array<Zone>    zones   = array.new<Zone>()
+var array<Level>   live    = array.new<Level>()
+var array<Setup>   setups  = array.new<Setup>()
+var array<Watch>   watch   = array.new<Watch>(2)
+var array<RSweep>  rsw     = array.new<RSweep>(2)
+var array<int>     majHIdx = array.new_int()
+var array<int>     majLIdx = array.new_int()
+var array<Sess>    sess    = array.from(Sess.new("ASIA"), Sess.new("LDN"), Sess.new("NYAM"), Sess.new("NYPM"))
+var Htf H60  = Htf.new(tag = "1H", sec = 3600, zonesOn = zones1h, isBias = biasTf == "1H", used = (zones1h or biasTf == "1H") and tfSec <= 3600, o = array.new_float(), h = array.new_float(), l = array.new_float(), c = array.new_float(), t = array.new_int(), shIdx = array.new_int(), shPx = array.new_float(), slIdx = array.new_int(), slPx = array.new_float(), pending = array.new<Pend>(), alive = array.new<Zone>())
+var Htf H240 = Htf.new(tag = "4H", sec = 14400, zonesOn = zones4h, isBias = biasTf == "4H", used = zones4h or biasTf == "4H", o = array.new_float(), h = array.new_float(), l = array.new_float(), c = array.new_float(), t = array.new_int(), shIdx = array.new_int(), shPx = array.new_float(), slIdx = array.new_int(), slPx = array.new_float(), pending = array.new<Pend>(), alive = array.new<Zone>())
+var Htf HD   = Htf.new(tag = "D", sec = 86400, zonesOn = zonesD, isBias = biasTf == "D", used = zonesD or biasTf == "D", o = array.new_float(), h = array.new_float(), l = array.new_float(), c = array.new_float(), t = array.new_int(), shIdx = array.new_int(), shPx = array.new_float(), slIdx = array.new_int(), slPx = array.new_float(), pending = array.new<Pend>(), alive = array.new<Zone>())
+
+var int    dayKey     = na
+var float  dayHi      = na
+var float  dayLo      = na
+var int    dayHiT     = na
+var int    dayLoT     = na
+var float  majHPx     = na
+var float  majLPx     = na
+var bool   crossedH   = true
+var bool   crossedL   = true
+var float  minorH     = na
+var float  minorL     = na
+var int    trend      = 0
+var string structEvent = ""
+
+// ───────────────────────────────────────────────────────────────── level helpers
+addLevel(float price, int kind, int src, string name, float score, int originT, int liveFrom) =>
+    live.push(Level.new(price = price, kind = kind, src = src, name = name, score = score, originT = originT, liveFrom = liveFrom))
+    true
+
+// keep only the newest `keep` live levels of one source and side
+capLevels(int src, int kind, int keep) =>
+    int cnt = 0
+    for lv in live
+        if lv.src == src and lv.kind == kind
+            cnt += 1
+    int drop = cnt - keep
+    int q = 0
+    while drop > 0 and q < live.size()
+        Level lv = live.get(q)
+        if lv.src == src and lv.kind == kind
+            live.remove(q)
+            drop -= 1
+        else
+            q += 1
+    true
+
+expireDaily() =>
+    int n = live.size()
+    if n > 0
+        for q = n - 1 to 0
+            int src = live.get(q).src
+            if src == SRC_PD or src == SRC_SESS
+                live.remove(q)
+    true
+
+lastBefore(array<int> idx, array<float> px, int before) =>
+    float out = na
+    int n = idx.size()
+    if n > 0
+        for q = n - 1 to 0
+            if idx.get(q) < before
+                out := px.get(q)
+                break
+    out
+
+joinNames(array<string> names, string sep, int maxN) =>
+    string s = ""
+    int n = math.min(maxN, names.size())
+    if n > 0
+        for k = 0 to n - 1
+            s := k == 0 ? names.get(k) : s + sep + names.get(k)
+    s
+
+// Merge levels closer than `thr`; the strongest member gives the price.
+flushGroup(array<Level> pool, array<int> grp) =>
+    array<float> sc = array.new_float()
+    for g in grp
+        sc.push(pool.get(g).score)
+    array<int> ord = sc.sort_indices(order.descending)
+    Level best = pool.get(grp.get(ord.get(0)))
+    array<string> names = array.new_string()
+    float score = 0.0
+    int originT = na
+    bool dashed = true
+    for k = 0 to grp.size() - 1
+        Level lv = pool.get(grp.get(ord.get(k)))
+        score += lv.score
+        originT := na(originT) ? lv.originT : math.min(originT, lv.originT)
+        if lv.src != SRC_SESS and lv.src != SRC_PD
+            dashed := false
+        if not names.includes(lv.name)
+            names.push(lv.name)
+    MLevel.new(price = best.price, names = names, score = score, originT = originT, dashed = dashed)
+
+mergeLevels(array<Level> pool, float thr) =>
+    array<MLevel> out = array.new<MLevel>()
+    int n = pool.size()
+    if n > 0
+        array<float> prices = array.new_float()
+        for lv in pool
+            prices.push(lv.price)
+        array<int> ord = prices.sort_indices(order.ascending)
+        array<int> grp = array.new_int()
+        float gFirst = na
+        for k = 0 to n - 1
+            Level lv = pool.get(ord.get(k))
+            if grp.size() > 0 and lv.price - gFirst > thr
+                out.push(flushGroup(pool, grp))
+                grp.clear()
+            if grp.size() == 0
+                gFirst := lv.price
+            grp.push(ord.get(k))
+        out.push(flushGroup(pool, grp))
+    out
+
+// ───────────────────────────────────────────────────────────────── HTF analysis
+// One step per CLOSED higher-timeframe candle: swings, bias, zone lifecycle,
+// new displacement legs → candidate zones.
+method step(Htf s, float o, float h, float l, float c, int tm, int barIdx) =>
+    s.o.push(o)
+    s.h.push(h)
+    s.l.push(l)
+    s.c.push(c)
+    s.t.push(tm)
+    int j = s.c.size() - 1
+    float trv = j == 0 ? h - l : math.max(h - l, math.abs(h - s.c.get(j - 1)), math.abs(l - s.c.get(j - 1)))
+    s.atr := j < 14 ? (s.atr * j + trv) / (j + 1) : (s.atr * 13 + trv) / 14
+    float a = s.atr > 0 ? s.atr : h - l
+    float newH = na
+    float newL = na
+    int newHT = na
+    int newLT = na
+
+    // swings confirmed now (pivot strength 2)
+    int i = j - 2
+    if i >= 2
+        bool ph = true
+        bool pl = true
+        for k = 1 to 2
+            if not (s.h.get(i) > s.h.get(i - k) and s.h.get(i) >= s.h.get(i + k))
+                ph := false
+            if not (s.l.get(i) < s.l.get(i - k) and s.l.get(i) <= s.l.get(i + k))
+                pl := false
+        if ph
+            s.shIdx.push(i)
+            s.shPx.push(s.h.get(i))
+            s.crossedH := false
+            newH := s.h.get(i)
+            newHT := s.t.get(i)
+        if pl
+            s.slIdx.push(i)
+            s.slPx.push(s.l.get(i))
+            s.crossedL := false
+            newL := s.l.get(i)
+            newLT := s.t.get(i)
+
+    // HTF structure → bias
+    if s.shPx.size() > 0 and not s.crossedH and c > s.shPx.last()
+        s.crossedH := true
+        s.trend := 1
+    if s.slPx.size() > 0 and not s.crossedL and c < s.slPx.last()
+        s.crossedL := true
+        s.trend := -1
+
+    // zones waiting for their BOS
+    int np = s.pending.size()
+    if np > 0
+        for q = np - 1 to 0
+            Pend p = s.pending.get(q)
+            int d = p.z.dir
+            bool brk = d == 1 ? c < p.z.bottom : c > p.z.top
+            if brk or j > p.expires
+                s.pending.remove(q)
+            else if (c - p.ref) * d > 0
+                p.z.reason := "BOS"
+                p.z.readyJ := j
+                p.z.activeFrom := barIdx
+                s.alive.push(p.z)
+                if s.zonesOn
+                    zones.push(p.z)
+                s.pending.remove(q)
+
+    // HTF-close invalidation (used by "HTF candle close beyond zone")
+    float buf = zoneBreakAtr * a
+    int nl = s.alive.size()
+    if nl > 0
+        for q = nl - 1 to 0
+            Zone z = s.alive.get(q)
+            if z.readyJ < j and (z.dir == 1 ? c < z.bottom - buf : c > z.top + buf)
+                z.htfBroken := true
+                s.alive.remove(q)
+    while s.alive.size() > 60
+        s.alive.shift()
+
+    // new displacement legs → candidate zones
+    for d in array.from(1, -1)
+        if (c - o) * d > 0
+            int k = j
+            while k >= 1 and j - (k - 1) < 3 and (s.c.get(k - 1) - s.o.get(k - 1)) * d > 0
+                k -= 1
+            if k != (d == 1 ? s.lastBullK : s.lastBearK)
+                float leg = (c - s.o.get(k)) * d
+                float rng = h - l
+                bool strong = rng > 0 and (d == 1 ? c - l : h - c) >= 0.5 * rng
+                if leg >= zoneDispAtr * a and strong
+                    if d == 1
+                        s.lastBullK := k
+                    else
+                        s.lastBearK := k
+                    // base = last opposite candle before the leg
+                    int b = -1
+                    if k >= 1
+                        b := k - 1
+                        for q = k - 1 to math.max(0, k - 3)
+                            if (s.c.get(q) - s.o.get(q)) * d < 0
+                                b := q
+                                break
+                    if b >= 0
+                        float distal = d == 1 ? s.l.get(b) : s.h.get(b)
+                        for q = b to k
+                            distal := d == 1 ? math.min(distal, s.l.get(q)) : math.max(distal, s.h.get(q))
+                        float proximal = d == 1 ? s.h.get(b) : s.l.get(b)
+                        float cap = zoneMaxHeightAtr * a
+                        if math.abs(proximal - distal) > cap
+                            proximal := distal + d * cap
+                        if (proximal - distal) * d > 0
+                            // liquidity: the base ran the previous swing on its side
+                            float prevSw = d == 1 ? lastBefore(s.slIdx, s.slPx, b) : lastBefore(s.shIdx, s.shPx, b)
+                            bool sweep = not na(prevSw) and (distal - prevSw) * d < 0
+                            // structure: the leg closed beyond the last swing on the other side
+                            float ref = d == 1 ? lastBefore(s.shIdx, s.shPx, k) : lastBefore(s.slIdx, s.slPx, k)
+                            bool bos = false
+                            if not na(ref)
+                                for q = k to j
+                                    if (s.c.get(q) - ref) * d > 0
+                                        bos := true
+                            Zone z = Zone.new(dir = d, top = math.max(proximal, distal), bottom = math.min(proximal, distal), originTime = s.t.get(b), tf = s.tag, reason = bos ? "BOS" : sweep ? "sweep" : "displacement")
+                            if reqMode == 2 or bos or (reqMode == 0 and sweep)
+                                z.readyJ := j
+                                z.activeFrom := barIdx
+                                s.alive.push(z)
+                                if s.zonesOn
+                                    zones.push(z)
+                            else if not na(ref)
+                                s.pending.push(Pend.new(z, ref, j + zoneBosBars))
+    [newH, newHT, newL, newLT]
+
+// Feed a closed HTF candle once; apply its swing levels and bias.
+feed(Htf s, float o, float h, float l, float c, int tm, int t) =>
+    bool fresh = s.used and not na(tm) and not na(c) and (na(s.lastT) or tm != s.lastT)
+    if fresh
+        s.lastT := tm
+        [nh, nht, nl, nlt] = s.step(o, h, l, c, tm, t)
+        if s.isBias
+            if not na(nh)
+                addLevel(nh, 1, SRC_HTF, s.tag + " H", 3.0, nht, t)
+                capLevels(SRC_HTF, 1, KEEP_HTF)
+            if not na(nl)
+                addLevel(nl, -1, SRC_HTF, s.tag + " L", 3.0, nlt, t)
+                capLevels(SRC_HTF, -1, KEEP_HTF)
+            E.htfBias := s.trend
+    fresh
+
+// ───────────────────────────────────────────────────────────────── profile
+profileFrom(int t) =>
+    int anchor = anchorMd == 0 ? (tfSec <= 900 ? 1 : 2) : anchorMd
+    int frm = t - profileBars + 1
+    if anchor == 1
+        frm := t - E.dayStartIdx < 24 ? E.prevDayStartIdx : E.dayStartIdx
+    else if anchor == 2
+        array<int> xs = array.new_int()
+        int nh = majHIdx.size()
+        int nl = majLIdx.size()
+        if nh > 0
+            xs.push(majHIdx.get(nh - 1))
+        if nh > 1
+            xs.push(majHIdx.get(nh - 2))
+        if nl > 0
+            xs.push(majLIdx.get(nl - 1))
+        if nl > 1
+            xs.push(majLIdx.get(nl - 2))
+        xs.sort(order.descending)
+        frm := xs.size() >= 2 ? xs.get(1) : t - profileBars
+        if t - frm < 30
+            frm := xs.size() >= 3 ? xs.get(2) : t - 30
+    math.max(0, frm, t - 4800)
+
+computeProfile(int frm, int toIdx, int rows, float vaPct) =>
+    Profile p = na
+    if toIdx - frm >= 5
+        float lo = na
+        float hi = na
+        for i = frm to toIdx
+            int off = bar_index - i
+            lo := na(lo) ? low[off] : math.min(lo, low[off])
+            hi := na(hi) ? high[off] : math.max(hi, high[off])
+        if hi > lo
+            float rowH = (hi - lo) / rows
+            array<float> buy = array.new_float(rows, 0.0)
+            array<float> sell = array.new_float(rows, 0.0)
+            for i = frm to toIdx
+                int off = bar_index - i
+                float v = nz(volume[off])
+                if v > 0
+                    float bs = nz(buyShare[off], 0.5)
+                    int r0 = math.max(0, math.min(rows - 1, math.floor((low[off] - lo) / rowH)))
+                    int r1 = math.max(0, math.min(rows - 1, math.floor((high[off] - lo) / rowH)))
+                    float per = v / (r1 - r0 + 1)
+                    for r = r0 to r1
+                        buy.set(r, buy.get(r) + per * bs)
+                        sell.set(r, sell.get(r) + per * (1 - bs))
+            int pocRow = 0
+            float total = 0.0
+            for r = 0 to rows - 1
+                float tt = buy.get(r) + sell.get(r)
+                total += tt
+                if tt > buy.get(pocRow) + sell.get(pocRow)
+                    pocRow := r
+            float acc = buy.get(pocRow) + sell.get(pocRow)
+            int va = pocRow
+            int vb = pocRow
+            while acc < total * vaPct / 100.0 and (va > 0 or vb < rows - 1)
+                float down = va > 0 ? buy.get(va - 1) + sell.get(va - 1) : -1.0
+                float up = vb < rows - 1 ? buy.get(vb + 1) + sell.get(vb + 1) : -1.0
+                if up >= down
+                    vb += 1
+                    acc += buy.get(vb) + sell.get(vb)
+                else
+                    va -= 1
+                    acc += buy.get(va) + sell.get(va)
+            // no volume on this feed → no profile
+            if total > 0
+                p := Profile.new(frm = frm, toIdx = toIdx, lo = lo, hi = hi, rowH = rowH, buy = buy, sell = sell, pocRow = pocRow, poc = lo + (pocRow + 0.5) * rowH, vah = lo + (vb + 1) * rowH, val = lo + va * rowH, vaLo = va, vaHi = vb)
+    p
+
+// Shared structural levels (longs and shorts use the same set)
+structuralPool(int t, bool withProfile) =>
+    array<Level> out = array.new<Level>()
+    for lv in live
+        if lv.liveFrom <= t
+            bool use = lv.src == SRC_SWING ? levelSwings : lv.src == SRC_HTF ? levelHtf : lv.src == SRC_SESS ? levelSessions : levelPd
+            if use
+                out.push(lv)
+    if withProfile and levelProfile
+        int frm = profileFrom(t)
+        Profile p = computeProfile(frm, t, profileRows, profileVa)
+        if not na(p)
+            int ot = time[bar_index - frm]
+            out.push(Level.new(price = p.poc, kind = 0, src = SRC_PROF, name = "POC", score = 2.0, originT = ot, liveFrom = t))
+            out.push(Level.new(price = p.vah, kind = 0, src = SRC_PROF, name = "VAH", score = 1.5, originT = ot, liveFrom = t))
+            out.push(Level.new(price = p.val, kind = 0, src = SRC_PROF, name = "VAL", score = 1.5, originT = ot, liveFrom = t))
+    out
+
+// ───────────────────────────────────────────────────────────────── entry helpers
+nearestZone(int t, int dir, float price, float prox) =>
+    Zone best = na
+    float bestD = na
+    for z in zones
+        if z.dir == dir and z.activeFrom <= t
+            float d = price > z.top ? price - z.top : price < z.bottom ? z.bottom - price : 0.0
+            if d <= prox and (na(bestD) or d < bestD)
+                best := z
+                bestD := d
+    best
+
+better(Level cur, Level lv, int dir) =>
+    na(cur) or lv.score > cur.score or (lv.score == cur.score and (lv.price - cur.price) * dir < 0)
+
+isDisp(int dir, float a) =>
+    float rng = high - low
+    float body = (close - open) * dir
+    float cs = rng > 0 ? (dir == 1 ? close - low : high - close) / rng : 0.0
+    rng > 0 and body > 0 and body >= minDispAtr * a and cs >= 0.7
+
+isRej(int dir, float a) =>
+    float rng = high - low
+    float cs = rng > 0 ? (dir == 1 ? close - low : high - close) / rng : 0.0
+    rng > 0 and (close - open) * dir >= 0 and cs >= 0.6 and rng >= minDispAtr * a
+
+htfAllows(int dir) =>
+    htfMode == 0 or (htfMode == 2 ? E.htfBias == dir : E.htfBias != -dir)
+
+extremeBack(int dir, int n) =>
+    float m = dir == 1 ? high : low
+    int n2 = math.min(n, bar_index)
+    if n2 >= 1
+        for q = 1 to n2
+            m := dir == 1 ? math.max(m, high[q]) : math.min(m, low[q])
+    m
+
+hitCount(Setup s) =>
+    int n = 0
+    for hv in s.tpHit
+        if hv >= 0
+            n += 1
+    n
+
+// Trade construction — every value is frozen here.
+buildSetup(int dir, int t, float extreme, string trigger, float retestPx, Zone zone) =>
+    Setup result = na
+    float a = atrV
+    float entry = retestOn and not na(retestPx) and (close - retestPx) * dir > 0 ? retestPx : close
+    float structural = extreme - dir * slBufferAtr * a
+    if not na(zone)
+        structural := dir == 1 ? math.min(structural, zone.bottom - slBufferAtr * a) : math.max(structural, zone.top + slBufferAtr * a)
+    float floorPx = entry - dir * minRiskAtr * a
+    float stop = dir == 1 ? math.min(structural, floorPx) : math.max(structural, floorPx)
+    float risk = (entry - stop) * dir
+    if risk > 0 and risk <= maxRiskAtr * a
+        // BONUS: nearest opposite zone in the trade's direction
+        float bonus = na
+        if bonusZone
+            for z in zones
+                if z.dir == -dir and z.activeFrom <= t
+                    float edge = dir == 1 ? z.bottom : z.top
+                    float r = (edge - entry) * dir / risk
+                    if r >= minTpR and r <= maxTpR and (na(bonus) or (edge - bonus) * dir < 0)
+                        bonus := edge
+        // TP1..TP4: shared structural levels between entry and the bonus zone
+        float thr = mergeAtr * a
+        array<MLevel> merged = mergeLevels(structuralPool(t, true), thr)
+        array<float> cKey = array.new_float()
+        array<int> cIdx = array.new_int()
+        int nm = merged.size()
+        if nm > 0
+            for k = 0 to nm - 1
+                MLevel m = merged.get(k)
+                float r = (m.price - entry) * dir / risk
+                bool ok = r >= minTpR and r <= maxTpR
+                if ok and not na(bonus) and (bonus - m.price) * dir < math.max(thr, 0.25 * a)
+                    ok := false
+                if ok
+                    cKey.push(-m.score * 1000.0 + math.abs(m.price - entry) / risk)
+                    cIdx.push(k)
+        array<float> pickPx = array.new_float()
+        array<string> pickNm = array.new_string()
+        int nc = cKey.size()
+        if nc > 0
+            array<int> ord = cKey.sort_indices(order.ascending)
+            for k = 0 to math.min(maxTargets, nc) - 1
+                MLevel m = merged.get(cIdx.get(ord.get(k)))
+                pickPx.push(m.price)
+                pickNm.push(joinNames(m.names, "/", 2))
+        array<float> tps = array.new_float()
+        array<string> labs = array.new_string()
+        array<string> nms = array.new_string()
+        array<bool> bon = array.new_bool()
+        array<int> hits = array.new_int()
+        int np = pickPx.size()
+        if np > 0
+            array<float> dKey = array.new_float()
+            for k = 0 to np - 1
+                dKey.push((pickPx.get(k) - entry) * dir)
+            array<int> o2 = dKey.sort_indices(order.ascending)
+            for k = 0 to np - 1
+                tps.push(pickPx.get(o2.get(k)))
+                labs.push("TP" + str.tostring(k + 1))
+                nms.push(pickNm.get(o2.get(k)))
+                bon.push(false)
+                hits.push(-1)
+        if np == 0 and rrFallback
+            for k = 1 to maxTargets
+                float price = entry + dir * k * risk
+                if not na(bonus) and (bonus - price) * dir <= 0
+                    break
+                tps.push(price)
+                labs.push("TP" + str.tostring(k))
+                nms.push(str.tostring(k) + "R")
+                bon.push(false)
+                hits.push(-1)
+        if not na(bonus)
+            tps.push(bonus)
+            labs.push("BONUS")
+            nms.push("opposite zone")
+            bon.push(true)
+            hits.push(-1)
+        if tps.size() > 0
+            bool filled = entry == close
+            result := Setup.new(id = 0, dir = dir, trigger = trigger, confirmIdx = t, fillIdx = filled ? t : -1, expiresIdx = t + retestBars, entry = entry, stop = stop, trail = stop, trailIdx = -1, risk = risk, tp = tps, tpLabel = labs, tpName = nms, tpBonus = bon, tpHit = hits, status = filled ? 1 : 0)
+    result
+
+openSetup(Setup s) =>
+    bool ok = not na(s)
+    if ok
+        E.seq := E.seq + 1
+        s.id := E.seq
+        setups.push(s)
+        if setups.size() > 150
+            setups.shift()
+        E.active := s
+        E.canTrade := false
+        watch.set(0, na)
+        watch.set(1, na)
+        rsw.set(0, na)
+        rsw.set(1, na)
+    ok
+
+// Stop first when both are inside one bar (conservative), then targets in order, then trail.
+manageSetup(Setup s, int t) =>
+    float adverse = s.dir == 1 ? low : high
+    if (adverse - s.trail) * s.dir <= 0
+        s.status := 2
+        s.exitIdx := t
+        s.outcome := hitCount(s) > 0 ? "trail" : "stop"
+    else
+        float fav = s.dir == 1 ? high : low
+        int n = s.tp.size()
+        for k = 0 to n - 1
+            if s.tpHit.get(k) < 0
+                if (fav - s.tp.get(k)) * s.dir < 0
+                    break
+                s.tpHit.set(k, t)
+        int hits = hitCount(s)
+        if hits == n
+            s.status := 2
+            s.exitIdx := t
+            s.outcome := "target"
+        else
+            int lag = trailMd == 3 ? 2 : trailMd >= 1 ? 1 : -1
+            if lag > 0 and hits >= lag
+                float dest = trailMd == 1 ? s.entry : hits == lag ? s.entry : s.tp.get(hits - lag - 1)
+                if (dest - s.trail) * s.dir > 0
+                    s.trail := dest
+                    s.trailIdx := t
+    true
+
+// ═════════════════════════════════════════════════════════════ ENGINE
+// Advances only on CONFIRMED bars, so nothing changes intrabar.
+Zone noZone = na
+if supported and barstate.isconfirmed
+    int t = bar_index
+    float a = atrV
+
+    // ---- trading-day rollover (18:00 New York)
+    if na(dayKey) or tradeDay != dayKey
+        if not na(dayKey)
+            expireDaily()
+            if not na(dayHi)
+                addLevel(dayHi, 1, SRC_PD, "PDH", 3.0, dayHiT, t)
+                addLevel(dayLo, -1, SRC_PD, "PDL", 3.0, dayLoT, t)
+            E.prevDayStartIdx := E.dayStartIdx
+        dayKey := tradeDay
+        E.dayStartIdx := t
+        dayHi := na
+        dayLo := na
+        for s in sess
+            s.seen := false
+            s.active := false
+    if na(dayHi) or high > dayHi
+        dayHi := high
+        dayHiT := time
+    if na(dayLo) or low < dayLo
+        dayLo := low
+        dayLoT := time
+
+    // ---- session ranges (levels go live when the session ends)
+    for q = 0 to 3
+        Sess s = sess.get(q)
+        bool inside = q == 0 ? inAsia : q == 1 ? inLdn : q == 2 ? inNyam : inNypm
+        if inside
+            if not s.seen
+                s.seen := true
+                s.active := true
+                s.hi := high
+                s.lo := low
+                s.hiT := time
+                s.loT := time
+                s.startIdx := t
+                s.endIdx := t
+            else if s.active
+                if high > s.hi
+                    s.hi := high
+                    s.hiT := time
+                if low < s.lo
+                    s.lo := low
+                    s.loT := time
+                s.endIdx := t
+        else if s.active
+            s.active := false
+            addLevel(s.hi, 1, SRC_SESS, s.label + " H", 2.0, s.hiT, t)
+            addLevel(s.lo, -1, SRC_SESS, s.label + " L", 2.0, s.loT, t)
+
+    // ---- chart swings: major (levels + structure) and minor (entry BOS)
+    if majHi
+        float p = high[swingStrength]
+        majHIdx.push(t - swingStrength)
+        if majHIdx.size() > 3
+            majHIdx.shift()
+        majHPx := p
+        crossedH := false
+        addLevel(p, 1, SRC_SWING, "SWING H", 1.0, time[swingStrength], t)
+        capLevels(SRC_SWING, 1, KEEP_SWINGS)
+    if majLo
+        float p = low[swingStrength]
+        majLIdx.push(t - swingStrength)
+        if majLIdx.size() > 3
+            majLIdx.shift()
+        majLPx := p
+        crossedL := false
+        addLevel(p, -1, SRC_SWING, "SWING L", 1.0, time[swingStrength], t)
+        capLevels(SRC_SWING, -1, KEEP_SWINGS)
+    if minHi
+        minorH := high[2]
+    if minLo
+        minorL := low[2]
+    if not na(majHPx) and not crossedH and close > majHPx
+        crossedH := true
+        structEvent := trend == -1 ? "CHoCH" : "BOS"
+        trend := 1
+    if not na(majLPx) and not crossedL and close < majLPx
+        crossedL := true
+        structEvent := trend == 1 ? "CHoCH" : "BOS"
+        trend := -1
+
+    // ---- higher-timeframe candles that have closed
+    feed(HD, oD, hD, lD, cD, tD, t)
+    feed(H240, o240, h240, l240, c240, t240, t)
+    feed(H60, o60, h60, l60, c60, t60, t)
+
+    // ---- zone lifecycle: confirmed break → gone; touches → retire
+    float zbuf = zoneBreakAtr * a
+    int zc = zones.size()
+    if zc > 0
+        for q = zc - 1 to 0
+            Zone z = zones.get(q)
+            if z.activeFrom <= t
+                bool brk = invMode == 0 ? (z.dir == 1 ? close < z.bottom - zbuf : close > z.top + zbuf) : invMode == 2 ? (z.dir == 1 ? low < z.bottom - zbuf : high > z.top + zbuf) : z.htfBroken
+                if brk
+                    z.broken := true
+                    zones.remove(q)
+                else
+                    bool touching = z.dir == 1 ? low <= z.top : high >= z.bottom
+                    bool wasOutside = t == 0 or (z.dir == 1 ? prevLow > z.top : prevHigh < z.bottom)
+                    if touching and wasOutside
+                        z.touches += 1
+                        if zoneMaxTouches > 0 and z.touches > zoneMaxTouches
+                            z.retired := true
+                            zones.remove(q)
+    while zones.size() > 80
+        zones.shift()
+
+    // ---- liquidity taken this bar (each level only once; most significant wins)
+    Level swL = na
+    Level swS = na
+    for lv in live
+        if not lv.taken and lv.liveFrom <= t
+            if lv.kind == -1 and low < lv.price
+                lv.taken := true
+                if better(swL, lv, 1)
+                    swL := lv
+            else if lv.kind == 1 and high > lv.price
+                lv.taken := true
+                if better(swS, lv, -1)
+                    swS := lv
+
+    // ---- manage the live / pending setup
+    Setup act = E.active
+    if not na(act) and t > act.confirmIdx
+        if act.status == 0
+            float tp1 = act.tp.get(0)
+            if t > act.expiresIdx
+                act.status := 3
+                act.outcome := "expired"
+                act.exitIdx := t
+            else if (close - tp1) * act.dir >= 0 and (act.dir == 1 ? low > act.entry : high < act.entry)
+                act.status := 3
+                act.outcome := "missed"
+                act.exitIdx := t
+            else if act.dir == 1 ? low <= act.entry : high >= act.entry
+                act.status := 1
+                act.fillIdx := t
+                if act.dir == 1 ? low <= act.stop : high >= act.stop
+                    act.status := 2
+                    act.outcome := "stop"
+                    act.exitIdx := t
+        else if act.status == 1 and t > act.fillIdx
+            manageSetup(act, t)
+        if act.status >= 2
+            E.active := na
+            E.cooldownUntil := t + cooldownBars
+
+    // ---- look for a new setup
+    E.canTrade := na(E.active) and t > E.cooldownUntil and t >= 30
+    float prox = zoneProxAtr * a
+    for i = 0 to 1
+        int dir = i == 0 ? 1 : -1
+        Level lv = i == 0 ? swL : swS
+        if confirmedMode
+            // sweep → reclaim → displacement → BOS/CHoCH
+            if not na(lv)
+                float ext = dir == 1 ? low : high
+                Zone zn = nearestZone(t, dir, ext, prox)
+                if not requireZone or not na(zn)
+                    float bosLvl = dir == 1 ? minorH : minorL
+                    if na(bosLvl) or (bosLvl - lv.price) * dir <= 0
+                        bosLvl := extremeBack(dir, 12)
+                    watch.set(i, Watch.new(dir = dir, lvl = lv, extreme = ext, start = t, bos = bosLvl, zone = zn))
+            Watch w = watch.get(i)
+            if not na(w)
+                if t - w.start > confirmBars
+                    watch.set(i, na)
+                else
+                    w.extreme := dir == 1 ? math.min(w.extreme, low) : math.max(w.extreme, high)
+                    bool alive = true
+                    if not w.reclaimed
+                        if (close - w.lvl.price) * dir > 0
+                            w.reclaimed := true
+                        else if t - w.start >= reclaimBars
+                            watch.set(i, na)
+                            alive := false
+                    if alive and w.reclaimed
+                        if isDisp(dir, a)
+                            w.disp := true
+                        if w.disp and (close - w.bos) * dir > 0
+                            watch.set(i, na)
+                            bool sameVisit = not na(w.zone) and w.zone.signalTouch == w.zone.touches
+                            if E.canTrade and htfAllows(dir) and not sameVisit
+                                Setup s = buildSetup(dir, t, w.extreme, w.lvl.name + " sweep", w.bos, noZone)
+                                if openSetup(s) and not na(w.zone)
+                                    w.zone.signalTouch := w.zone.touches
+        else
+            // zone touch + rejection, or sweep + rejection back through the level
+            if not na(lv)
+                rsw.set(i, RSweep.new(lvl = lv, extreme = dir == 1 ? low : high, idx = t))
+            RSweep rs = rsw.get(i)
+            if not na(rs)
+                rs.extreme := dir == 1 ? math.min(rs.extreme, low) : math.max(rs.extreme, high)
+                if t - rs.idx > reclaimBars
+                    rsw.set(i, na)
+                    rs := na
+            if E.canTrade and htfAllows(dir) and isRej(dir, a)
+                bool fired = false
+                for z in zones
+                    if z.dir == dir and z.activeFrom <= t and z.signalTouch != z.touches
+                        bool touched = dir == 1 ? low <= z.top and close > z.bottom : high >= z.bottom and close < z.top
+                        if touched
+                            Setup s = buildSetup(dir, t, dir == 1 ? low : high, z.tf + (dir == 1 ? " demand" : " supply") + " touch", dir == 1 ? z.top : z.bottom, z)
+                            if openSetup(s)
+                                z.signalTouch := z.touches
+                                fired := true
+                            break
+                if not fired and not na(rs) and (close - rs.lvl.price) * dir > 0
+                    Zone zn = nearestZone(t, dir, rs.extreme, prox)
+                    bool blocked = (requireZone and na(zn)) or (not na(zn) and zn.signalTouch == zn.touches)
+                    if not blocked
+                        Setup s = buildSetup(dir, t, rs.extreme, rs.lvl.name + " sweep", rs.lvl.price, noZone)
+                        if openSetup(s) and not na(zn)
+                            zn.signalTouch := zn.touches
+
+// ═════════════════════════════════════════════════════════════ DRAWING
+// Everything is deleted and rebuilt on the last bar only.
+var array<line>  gLines  = array.new<line>()
+var array<box>   gBoxes  = array.new<box>()
+var array<label> gLabels = array.new<label>()
+
+clearAll() =>
+    for x in gLines
+        x.delete()
+    for x in gBoxes
+        x.delete()
+    for x in gLabels
+        x.delete()
+    gLines.clear()
+    gBoxes.clear()
+    gLabels.clear()
+    true
+
+mkLine(int x1, float y1, int x2, float y2, bool byTime, color col, int w, string st) =>
+    gLines.push(line.new(x1, y1, x2, y2, xloc = byTime ? xloc.bar_time : xloc.bar_index, color = col, width = w, style = st))
+    true
+
+mkBox(int x1, float top, int x2, float bottom, bool byTime, color bg, color border) =>
+    gBoxes.push(box.new(x1, top, x2, bottom, xloc = byTime ? xloc.bar_time : xloc.bar_index, bgcolor = bg, border_color = border, border_width = na(border) ? 0 : 1))
+    true
+
+mkMarker(int x, int dir, color col) =>
+    gLabels.push(label.new(x, na, "", xloc = xloc.bar_index, yloc = dir == 1 ? yloc.belowbar : yloc.abovebar, style = dir == 1 ? label.style_triangleup : label.style_triangledown, color = col, size = size.tiny))
+    true
+
+clash(array<float> pY, array<int> pX, int x, float y, float gap) =>
+    bool hit = false
+    int n = pY.size()
+    if n > 0
+        for q = 0 to n - 1
+            if pX.get(q) == x and math.abs(pY.get(q) - y) < gap
+                hit := true
+                break
+    hit
+
+// Right-edge labels: highest priority first; setup and zone labels are nudged
+// up/down when crowded, level labels are dropped (their line stays).
+placeLabels(array<Lbl> items, float gap) =>
+    int n = items.size()
+    if n > 0
+        array<float> keys = array.new_float()
+        for k = 0 to n - 1
+            keys.push(-items.get(k).pri * 1000.0 + k)
+        array<int> ord = keys.sort_indices(order.ascending)
+        array<float> pY = array.new_float()
+        array<int> pX = array.new_int()
+        for k = 0 to n - 1
+            Lbl it = items.get(ord.get(k))
+            float y = na
+            if not clash(pY, pX, it.x, it.price, gap)
+                y := it.price
+            else if it.pri >= 6
+                for m = 1 to 4
+                    float cand = it.price + (m % 2 == 1 ? 1 : -1) * math.ceil(m / 2.0) * gap
+                    if not clash(pY, pX, it.x, cand, gap)
+                        y := cand
+                        break
+                if na(y)
+                    y := it.price
+            if not na(y)
+                gLabels.push(label.new(it.x, y, it.txt, xloc = xloc.bar_time, style = label.style_label_left, color = color.new(color.black, 100), textcolor = it.col, size = size.small, tooltip = it.tip))
+                pY.push(y)
+                pX.push(it.x)
+    n
+
+pickSetup(int lc) =>
+    Setup out = na
+    float keepBars = keepClosedHours * 3600.0 / tfSec
+    int n = setups.size()
+    if n > 0
+        for q = n - 1 to 0
+            Setup s = setups.get(q)
+            if s.status <= 1
+                out := s
+                break
+            if s.status == 2
+                if lc - s.exitIdx <= keepBars
+                    out := s
+                break
+    out
+
+setupText(Setup s) =>
+    string txt = "None"
+    color col = mutedCol
+    if not na(s)
+        string side = s.dir == 1 ? "Long" : "Short"
+        int hits = hitCount(s)
+        if s.status == 0
+            txt := side + " · awaiting retest"
+        else if s.status == 1
+            txt := side + " · " + str.tostring(hits) + "/" + str.tostring(s.tp.size()) + " targets"
+        else
+            txt := side + " closed · " + (s.outcome == "target" ? "all targets" : s.outcome == "trail" ? "trailed out after " + str.tostring(hits) : "stopped")
+        col := s.status <= 1 ? (s.dir == 1 ? bullCol : bearCol) : mutedCol
+    [txt, col]
+
+int   lastC   = barstate.isconfirmed ? bar_index : bar_index - 1
+Setup shown   = na
+float tagEntry = na
+float tagSl    = na
+float tagTp1   = na
+float tagTp2   = na
+float tagTp3   = na
+float tagTp4   = na
+float tagBonus = na
+
+if barstate.islast
+    clearAll()
+    if supported and lastC > 30
+        float aC = nz(barstate.isconfirmed ? atrV : atrV[1], high - low)
+        float px = close
+        int rightT = time + setupExtendBars * tfMs
+        shown := pickSetup(lastC)
+        array<Lbl> lbls = array.new<Lbl>()
+
+        // ---- label spacing in price units
+        float gap = labelGapAtr * aC
+        if adaptiveGap
+            float vh = high
+            float vl = low
+            int k = 0
+            while k < 4900 and k < bar_index and time[k] >= chart.left_visible_bar_time
+                vh := math.max(vh, high[k])
+                vl := math.min(vl, low[k])
+                k += 1
+            gap := math.max((vh - vl) * 0.03, aC * 0.05)
+
+        // ---- session range boxes (today, optional)
+        if sessBoxes
+            for q = 0 to 3
+                Sess s = sess.get(q)
+                if s.seen and (q < 3 or nyPm) and s.startIdx > bar_index - 4900
+                    mkBox(s.startIdx, s.hi, s.endIdx, s.lo, false, sessCol, color.new(sessCol, 60))
+
+        // ---- nearest BUY zone below / SELL zone above, per enabled timeframe
+        for q = 0 to 2
+            Htf hs = q == 0 ? HD : q == 1 ? H240 : H60
+            if hs.zonesOn and hs.sec >= tfSec
+                float cap = zoneMaxDistAtr * aC * math.sqrt(hs.sec * 1.0 / tfSec)
+                Zone buyZ = na
+                Zone sellZ = na
+                for z in zones
+                    if z.tf == hs.tag and z.activeFrom <= lastC
+                        if z.dir == 1 and z.bottom < px and px - z.top <= cap and (na(buyZ) or z.top > buyZ.top)
+                            buyZ := z
+                        if z.dir == -1 and z.top > px and z.bottom - px <= cap and (na(sellZ) or z.bottom < sellZ.bottom)
+                            sellZ := z
+                if not na(buyZ)
+                    mkBox(buyZ.originTime, buyZ.top, rightT, buyZ.bottom, true, buyZoneCol, color.new(bullCol, 60))
+                    lbls.push(Lbl.new(buyZ.top - gap * 0.5, "BUY ZONE · " + hs.tag, bullCol, 6, rightT, buyZ.reason + " · " + str.tostring(buyZ.bottom, format.mintick) + " – " + str.tostring(buyZ.top, format.mintick)))
+                if not na(sellZ)
+                    mkBox(sellZ.originTime, sellZ.top, rightT, sellZ.bottom, true, sellZoneCol, color.new(bearCol, 60))
+                    lbls.push(Lbl.new(sellZ.bottom + gap * 0.5, "SELL ZONE · " + hs.tag, bearCol, 6, rightT, sellZ.reason + " · " + str.tostring(sellZ.bottom, format.mintick) + " – " + str.tostring(sellZ.top, format.mintick)))
+
+        // ---- volume profile (rows split buy / sell)
+        if profileOn
+            int frm = profileFrom(lastC)
+            Profile p = computeProfile(frm, lastC, profileRows, profileVa)
+            if not na(p)
+                int span = lastC - frm + 1
+                float width = math.max(4.0, span * profileWidth / 100.0)
+                float mx = 0.0
+                for r = 0 to profileRows - 1
+                    mx := math.max(mx, p.buy.get(r) + p.sell.get(r))
+                for r = 0 to profileRows - 1
+                    float tot = p.buy.get(r) + p.sell.get(r)
+                    if tot > 0 and mx > 0
+                        float len = width * tot / mx
+                        float buyLen = len * p.buy.get(r) / tot
+                        bool inVa = r >= p.vaLo and r <= p.vaHi
+                        float transp = inVa ? 100 - profileOpacity : 100 - profileOpacity * 0.5
+                        float yT = p.lo + (r + 1) * p.rowH - p.rowH * 0.08
+                        float yB = p.lo + r * p.rowH + p.rowH * 0.08
+                        int xb = frm + math.round(buyLen)
+                        int xe = frm + math.round(len)
+                        if xb > frm
+                            mkBox(frm, yT, xb, yB, false, color.new(bullCol, transp), na)
+                        if xe > xb
+                            mkBox(xb, yT, xe, yB, false, color.new(bearCol, transp), na)
+                int xl = frm + math.round(width) + 1
+                mkLine(frm, p.poc, lastC, p.poc, false, color.new(#ffb74d, 15), 2, line.style_solid)
+                mkLine(frm, p.vah, lastC, p.vah, false, color.new(#ab47bc, 45), 1, line.style_dashed)
+                mkLine(frm, p.val, lastC, p.val, false, color.new(#ab47bc, 45), 1, line.style_dashed)
+                gLabels.push(label.new(xl, p.poc, "POC", style = label.style_label_left, color = color.new(color.black, 100), textcolor = color.new(#ffb74d, 0), size = size.tiny))
+                gLabels.push(label.new(xl, p.vah, "VAH", style = label.style_label_left, color = color.new(color.black, 100), textcolor = color.new(#ab47bc, 20), size = size.tiny))
+                gLabels.push(label.new(xl, p.val, "VAL", style = label.style_label_left, color = color.new(color.black, 100), textcolor = color.new(#ab47bc, 20), size = size.tiny))
+                gLabels.push(label.new(frm + math.round(width / 2), p.lo, intrabar ? "VP · intrabar up/down" : "VP · est. buy/sell", style = label.style_label_up, color = color.new(color.black, 100), textcolor = mutedCol, size = size.tiny, tooltip = intrabar ? "Buy/sell split from 1-minute up/down volume" : "Buy/sell split ESTIMATED from each candle's close location"))
+
+        // ---- the one trade plan
+        array<float> taken = array.new_float()
+        if not na(shown)
+            Setup s = shown
+            bool liveS = s.status <= 1
+            int x1 = math.max(s.fillIdx >= 0 ? s.fillIdx : s.confirmIdx, bar_index - 4900)
+            int x2 = liveS ? math.max(bar_index + setupExtendBars, x1 + 6) : math.max(s.exitIdx, x1 + 4)
+            int x2T = x2 > bar_index ? time + (x2 - bar_index) * tfMs : time[bar_index - x2]
+            float lastTp = s.tp.last()
+            mkBox(x1, math.max(s.entry, lastTp), x2, math.min(s.entry, lastTp), false, color.new(bullCol, liveS ? 89 : 93), na)
+            mkBox(x1, math.max(s.entry, s.stop), x2, math.min(s.entry, s.stop), false, color.new(bearCol, liveS ? 86 : 92), na)
+            mkLine(x1, s.entry, x2, s.entry, false, color.new(#d1d4dc, 10), 1, s.status == 0 ? line.style_dashed : line.style_solid)
+            lbls.push(Lbl.new(s.entry, s.status == 0 ? "ENTRY · limit" : "ENTRY", color.new(#d1d4dc, 0), 9, x2T, s.trigger + " · " + str.tostring(s.entry, format.mintick)))
+            mkLine(x1, s.stop, x2, s.stop, false, color.new(bearCol, 5), 1, line.style_solid)
+            lbls.push(Lbl.new(s.stop, "SL", bearCol, 9, x2T, str.tostring(s.stop, format.mintick)))
+            taken.push(s.entry)
+            taken.push(s.stop)
+            for k = 0 to s.tp.size() - 1
+                float tpx = s.tp.get(k)
+                bool hit = s.tpHit.get(k) >= 0
+                color col = s.tpBonus.get(k) ? bonusCol : bullCol
+                mkLine(x1, tpx, x2, tpx, false, color.new(col, hit ? 0 : 20), hit ? 2 : 1, line.style_solid)
+                float rr = (tpx - s.entry) * s.dir / s.risk
+                lbls.push(Lbl.new(tpx, s.tpLabel.get(k) + (hit and showChecks ? " ✓" : ""), col, 8, x2T, s.tpName.get(k) + " · " + str.tostring(tpx, format.mintick) + " · " + str.tostring(rr, "#.#") + "R"))
+                taken.push(tpx)
+            if showTrail and s.trailIdx >= 0 and s.trail != s.stop
+                mkLine(math.max(s.trailIdx, x1), s.trail, x2, s.trail, false, color.new(#fdd835, 15), 1, line.style_dashed)
+                if s.trail != s.entry and not s.tp.includes(s.trail)
+                    lbls.push(Lbl.new(s.trail, "TRAIL", color.new(#fdd835, 0), 7, x2T, str.tostring(s.trail, format.mintick)))
+            mkMarker(x1, s.dir, s.dir == 1 ? bullCol : bearCol)
+            if liveS and axisTags
+                tagEntry := s.entry
+                tagSl := s.stop
+                int n = 0
+                for k = 0 to s.tp.size() - 1
+                    if s.tpBonus.get(k)
+                        tagBonus := s.tp.get(k)
+                    else
+                        n += 1
+                        if n == 1
+                            tagTp1 := s.tp.get(k)
+                        else if n == 2
+                            tagTp2 := s.tp.get(k)
+                        else if n == 3
+                            tagTp3 := s.tp.get(k)
+                        else
+                            tagTp4 := s.tp.get(k)
+
+        // ---- structural levels: the nearest few above and below price
+        if showLevels
+            array<MLevel> mg = mergeLevels(structuralPool(lastC, false), mergeAtr * aC)
+            float thr = math.max(mergeAtr * aC, aC * 0.15)
+            array<float> abKey = array.new_float()
+            array<int> abIdx = array.new_int()
+            array<float> beKey = array.new_float()
+            array<int> beIdx = array.new_int()
+            int nm = mg.size()
+            if nm > 0
+                for k = 0 to nm - 1
+                    MLevel m = mg.get(k)
+                    bool keep = true
+                    for tx in taken
+                        if math.abs(tx - m.price) < thr
+                            keep := false
+                    if keep
+                        if m.price > px
+                            abKey.push(m.price)
+                            abIdx.push(k)
+                        else if m.price < px
+                            beKey.push(-m.price)
+                            beIdx.push(k)
+            for side = 0 to 1
+                array<float> ks = side == 0 ? abKey : beKey
+                array<int> ix = side == 0 ? abIdx : beIdx
+                int cnt = ks.size()
+                if cnt > 0
+                    array<int> ord = ks.sort_indices(order.ascending)
+                    for k = 0 to math.min(levelsPerSide, cnt) - 1
+                        MLevel m = mg.get(ix.get(ord.get(k)))
+                        mkLine(m.originT, m.price, rightT, m.price, true, levelCol, 1, m.dashed ? line.style_dashed : line.style_solid)
+                        lbls.push(Lbl.new(m.price, joinNames(m.names, " · ", 2), levelTxtCol, 1, rightT, str.tostring(m.price, format.mintick)))
+
+        // ---- past setups as small markers (off by default)
+        if showHistory
+            int n = setups.size()
+            int drawn = 0
+            if n > 0
+                for q = n - 1 to 0
+                    Setup s = setups.get(q)
+                    bool isShown = not na(shown) and s.id == shown.id
+                    if not isShown and s.fillIdx >= 0 and s.fillIdx > bar_index - 4900 and drawn < 80
+                        color col = s.status == 1 ? mutedCol : hitCount(s) > 0 ? color.new(bullCol, 10) : color.new(bearCol, 10)
+                        mkMarker(s.fillIdx, s.dir, col)
+                        drawn += 1
+
+        placeLabels(lbls, gap)
+
+// ───────────────────────────────────────────────────────────────── axis tags & EMAs
+plot(tagEntry, "Entry tag", color.new(#5d6470, 0), display = display.price_scale)
+plot(tagSl, "SL tag", color.new(#c94845, 0), display = display.price_scale)
+plot(tagTp1, "TP1 tag", color.new(#1f8a80, 0), display = display.price_scale)
+plot(tagTp2, "TP2 tag", color.new(#1f8a80, 0), display = display.price_scale)
+plot(tagTp3, "TP3 tag", color.new(#1f8a80, 0), display = display.price_scale)
+plot(tagTp4, "TP4 tag", color.new(#1f8a80, 0), display = display.price_scale)
+plot(tagBonus, "BONUS tag", color.new(#b0832f, 0), display = display.price_scale)
+
+plot(ema9On and supported ? e9 : na, "EMA 9", color.new(ema9Col, 30), 1)
+plot(ema21On and supported ? e21 : na, "EMA 21", color.new(ema21Col, 30), 1)
+plot(ema50On and supported ? e50 : na, "EMA 50", color.new(ema50Col, 30), 1)
+plot(ema200On and supported ? e200 : na, "EMA 200", color.new(ema200Col, 30), 1)
+
+// ───────────────────────────────────────────────────────────────── dashboard
+string tablePos = dashPos == "Top right" ? position.top_right : dashPos == "Bottom right" ? position.bottom_right : dashPos == "Top left" ? position.top_left : position.bottom_left
+var table dash = table.new(tablePos, 2, 4, bgcolor = color.new(#131722, 10), frame_color = color.new(#2a2e39, 0), frame_width = 1, border_width = 0)
+
+dashRow(int r, string k, string v, color vc) =>
+    table.cell(dash, 0, r, k, text_color = mutedCol, text_size = size.small, text_halign = text.align_left)
+    table.cell(dash, 1, r, v, text_color = vc, text_size = size.small, text_halign = text.align_left)
+    true
+
+if barstate.islast
+    table.clear(dash, 0, 0, 1, 3)
+    if not supported
+        dashRow(0, "Z2Z [K]", "built for 1m–1H charts", mutedCol)
+    else if dashOn
+        color up = bullCol
+        color dn = bearCol
+        string bias = E.htfBias == 1 ? "Bullish" : E.htfBias == -1 ? "Bearish" : "Neutral"
+        dashRow(0, "HTF Bias", bias + " · " + biasTf, E.htfBias == 1 ? up : E.htfBias == -1 ? dn : mutedCol)
+        int off = barstate.isconfirmed ? 0 : 1
+        string sessName = inAsia[off] ? "Asia" : inLdn[off] ? "London" : inNyam[off] ? "New York AM" : inNypm[off] ? "New York PM" : "Off-session"
+        dashRow(1, "Session", sessName, color.new(#d1d4dc, 0))
+        string st = trend == 0 ? "Ranging" : (trend == 1 ? "Bullish" : "Bearish") + (structEvent != "" ? " · " + structEvent : "")
+        dashRow(2, "Structure", st, trend == 1 ? up : trend == -1 ? dn : mutedCol)
+        [stxt, scol] = setupText(shown)
+        string rowTxt = stxt
+        color rowCol = scol
+        Watch w0 = watch.get(0)
+        Watch w1 = watch.get(1)
+        Watch ww = not na(w0) ? w0 : w1
+        if na(shown) and not na(ww)
+            rowTxt := "Watching " + (ww.dir == 1 ? "long" : "short") + " · " + (not ww.reclaimed ? "swept, awaiting reclaim" : not ww.disp ? "reclaimed, awaiting displacement" : "awaiting BOS")
+            rowCol := color.new(#d1d4dc, 0)
+        dashRow(3, "Active Setup", rowTxt, rowCol)

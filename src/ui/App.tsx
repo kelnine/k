@@ -3,9 +3,10 @@ import type { DataAdapter, SymbolInfo, Ticker, Timeframe } from '../data'
 import { TIMEFRAMES } from '../data'
 import type { DrawingTool } from '../engine/drawings'
 import { formatPrice } from '../engine/utils'
-import { INDICATORS } from '../indicators'
+import { canonicalIndicatorId, INDICATORS, type IndicatorDef } from '../indicators'
 import { BotFeed } from './BotFeed'
 import { ChartView } from './ChartView'
+import { IndicatorSettings } from './IndicatorSettings'
 
 type Layout = '1' | '2h' | '2v' | '4'
 
@@ -41,7 +42,10 @@ function loadState(): PersistedState {
     const parsed = JSON.parse(raw) as Partial<PersistedState>
     return {
       layout: parsed.layout ?? DEFAULT_STATE.layout,
-      cells: parsed.cells?.length === 4 ? parsed.cells : DEFAULT_STATE.cells,
+      cells:
+        parsed.cells?.length === 4
+          ? parsed.cells.map((c) => ({ ...c, indicators: [...new Set(c.indicators.map(canonicalIndicatorId))] }))
+          : DEFAULT_STATE.cells,
       watchlist: parsed.watchlist ?? DEFAULT_STATE.watchlist,
     }
   } catch {
@@ -191,6 +195,7 @@ export function App({ adapter }: { adapter: DataAdapter }) {
   const [activeCell, setActiveCell] = useState(0)
   const [tool, setTool] = useState<DrawingTool>('cursor')
   const [indMenuOpen, setIndMenuOpen] = useState(false)
+  const [settingsFor, setSettingsFor] = useState<IndicatorDef | null>(null)
   const indMenuRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -251,6 +256,19 @@ export function App({ adapter }: { adapter: DataAdapter }) {
                   />
                   <span>{ind.name}</span>
                   <span className="ind-kind">{ind.kind === 'pane' ? 'pane' : 'overlay'}</span>
+                  {ind.settings && (
+                    <button
+                      className="ind-gear"
+                      title="Settings"
+                      onClick={(e) => {
+                        e.preventDefault()
+                        setSettingsFor(ind)
+                        setIndMenuOpen(false)
+                      }}
+                    >
+                      ⚙
+                    </button>
+                  )}
                 </label>
               ))}
             </div>
@@ -270,7 +288,7 @@ export function App({ adapter }: { adapter: DataAdapter }) {
         </div>
         <div className="spacer" />
         <div className={`feed-badge ${adapter.id}`}>
-          {adapter.id === 'binance' ? '● Live · Binance' : '● Demo data (offline)'}
+          {adapter.id === 'demo' ? '● Demo data (offline)' : `● Live · ${adapter.name}`}
         </div>
       </header>
 
@@ -304,6 +322,8 @@ export function App({ adapter }: { adapter: DataAdapter }) {
             />
           ))}
         </main>
+
+        {settingsFor && <IndicatorSettings def={settingsFor} onClose={() => setSettingsFor(null)} />}
 
         <aside className="watchlist">
           <div className="watch-header">Watchlist</div>

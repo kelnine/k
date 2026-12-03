@@ -14,11 +14,17 @@ function toCandle(r: Raw): Candle {
     low: parseFloat(r[3]),
     close: parseFloat(r[4]),
     volume: parseFloat(r[5]),
+    // index 9 = taker buy base volume (true aggressor split)
+    buyVolume: r[9] !== undefined ? parseFloat(String(r[9])) : undefined,
   }
 }
 
 /** WebSocket that re-dials with backoff until closed via the returned fn. */
-function persistentSocket(url: string, onMessage: (data: any) => void): () => void {
+export function persistentSocket(
+  url: string,
+  onMessage: (data: any) => void,
+  onOpen?: (ws: WebSocket) => void,
+): () => void {
   let ws: WebSocket | null = null
   let closed = false
   let retry = 1000
@@ -26,6 +32,10 @@ function persistentSocket(url: string, onMessage: (data: any) => void): () => vo
   const dial = () => {
     if (closed) return
     ws = new WebSocket(url)
+    if (onOpen) {
+      const sock = ws
+      ws.onopen = () => onOpen(sock)
+    }
     ws.onmessage = (ev) => {
       retry = 1000
       try {
@@ -115,6 +125,7 @@ export class BinanceAdapter implements DataAdapter {
         low: parseFloat(k.l),
         close: parseFloat(k.c),
         volume: parseFloat(k.v),
+        buyVolume: k.V !== undefined ? parseFloat(k.V) : undefined,
       })
     })
   }
