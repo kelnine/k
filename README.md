@@ -96,9 +96,11 @@ fewer, trend-aligned setups.
 
 **Session Sweep Zones** (`pine/session-sweep-zones.pine`) is the lightweight
 Pine v6 script that came before the suite: session/PDH/PDL sweep → reclaim →
-entry, SL and up to four targets, with the same alerts. It shows only the
-current trade and today's untaken levels (merged when close), runs its logic
-on confirmed bars only and rebuilds its drawings on the last bar.
+entry, SL and up to four targets, with the same alerts. The open trade gets
+lines and right-edge labels; the last 15 closed trades (configurable) are
+small faded boxes with a result tag; only today's untaken levels are drawn
+(merged when close). Logic runs on confirmed bars only and the drawings are
+rebuilt on the last bar.
 
 ## Run it
 

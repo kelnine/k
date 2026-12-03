@@ -12,14 +12,15 @@
 //           liquidity, topped up with R multiples.
 //  Manage : TP2 hit → stop to entry, TP3 hit → stop to TP1.
 //
-//  Clean by design: one trade on the chart (the open one, labelled at the
-//  right edge; or the last closed one, lines only, for a few hours), today's
-//  untaken levels only, no banners or running tallies. Hover the entry marker
-//  for the full plan. Every drawing is rebuilt on the last bar, so nothing
-//  piles up, and the logic only runs on confirmed bars, so signals do not
-//  repaint.
+//  Clean by design: the open trade is the only one with lines and labels
+//  (at the right edge). Past trades are small faded boxes, red for the risk
+//  and green up to the furthest target reached, with a tiny result tag on the
+//  stop-side corner; hover it for the full plan. Today's untaken levels only, no
+//  banners or running tallies. Every drawing is rebuilt on the last bar, so
+//  nothing piles up, and the logic only runs on confirmed bars, so signals do
+//  not repaint.
 // ─────────────────────────────────────────────────────────────────────────────
-indicator("Session Sweep Zones", "SSZ", overlay = true, max_lines_count = 100, max_boxes_count = 50, max_labels_count = 150)
+indicator("Session Sweep Zones", "SSZ", overlay = true, max_lines_count = 100, max_boxes_count = 100, max_labels_count = 150)
 
 // ───── inputs
 grpS      = "Sessions"
@@ -42,8 +43,7 @@ grpV        = "Display"
 showLevels  = input.bool(true, "Session levels", group = grpV)
 mergeAtr    = input.float(0.3, "Merge levels closer than (ATR)", minval = 0, step = 0.05, group = grpV)
 showAsiaBox = input.bool(false, "Today's Asia range box", group = grpV)
-showHistory = input.bool(false, "Past trades as small markers", group = grpV)
-keepClosedH = input.int(6, "Keep a closed trade visible (hours)", minval = 0, group = grpV)
+pastCount   = input.int(15, "Past trades on chart", minval = 0, maxval = 40, group = grpV, tooltip = "Closed trades drawn as small faded boxes with a result tag. 0 = open trade only.")
 extendBars  = input.int(8, "Extend lines right (bars)", minval = 2, maxval = 50, group = grpV)
 showTable   = input.bool(true, "Status table", group = grpV)
 bullCol     = input.color(#26a69a, "Long / target", inline = "c1", group = grpV)
@@ -83,6 +83,7 @@ type Trade
     int           exitIdx  = -1
     bool          isOpen   = true
     string        outcome  = ""
+    float         exitPx
 
 // ───── helpers
 updSess(Sess s, bool inS, string nm, array<Level> lv) =>
@@ -161,11 +162,21 @@ openTrade(int dir, float ext, string swName, float aV, array<Level> lv) =>
             t := Trade.new(dir = dir, why = swName + " swept", entry = entry, sl = sl, trail = sl, risk = risk, entryIdx = bar_index, tp = tp, src = src, hit = array.new<bool>(tp.size(), false))
     t
 
-closeTrade(Trade t, string why) =>
+closeTrade(Trade t, string why, float px) =>
     t.isOpen  := false
     t.exitIdx := bar_index
     t.outcome := why
+    t.exitPx  := px
     true
+
+planText(Trade t) =>
+    string s = (t.dir == 1 ? "Long · " : "Short · ") + t.why + "\nEntry " + str.tostring(t.entry, format.mintick) + "\nSL " + str.tostring(t.sl, format.mintick)
+    for k = 0 to t.tp.size() - 1
+        s += "\nTP" + str.tostring(k + 1) + " " + str.tostring(t.tp.get(k), format.mintick) + " (" + t.src.get(k) + ")" + (t.hit.get(k) ? " ✓" : "")
+    if not t.isOpen
+        float r = (t.exitPx - t.entry) * t.dir / t.risk
+        s += "\nClosed: " + t.outcome + " @ " + str.tostring(t.exitPx, format.mintick) + " (" + (r >= 0 ? "+" : "") + str.tostring(r, "0.0") + "R)"
+    s
 
 // ───── state
 okTf = timeframe.isintraday and timeframe.in_seconds() <= 3600
@@ -236,7 +247,7 @@ if okTf and barstate.isconfirmed
         int hits = hitCount(tr)
         float adverse = tr.dir == 1 ? low : high
         if (adverse - tr.trail) * tr.dir <= 0
-            closeTrade(tr, hits >= 2 ? "trailed out" : hits == 1 ? "stopped after TP1" : "stopped")
+            closeTrade(tr, hits >= 2 ? "trailed out" : hits == 1 ? "stopped after TP1" : "stopped", tr.trail)
         else
             float fav = tr.dir == 1 ? high : low
             for k = 0 to n - 1
@@ -246,7 +257,7 @@ if okTf and barstate.isconfirmed
                     tr.hit.set(k, true)
                     hits += 1
             if hits == n
-                closeTrade(tr, "all targets")
+                closeTrade(tr, "all targets", tr.tp.last())
             else
                 if hits >= 2
                     float newTrail = tr.entry
@@ -256,7 +267,7 @@ if okTf and barstate.isconfirmed
                         tr.trail    := newTrail
                         tr.trailIdx := bar_index
                 if bar_index - tr.entryIdx >= maxHold
-                    closeTrade(tr, "time exit")
+                    closeTrade(tr, "time exit", close)
 
     // sweeps of live, untaken levels
     float  swLo  = na
@@ -341,47 +352,55 @@ marker(int x, int dir, color col, string tip) =>
     gLabels.push(label.new(x, na, "", yloc = dir == 1 ? yloc.belowbar : yloc.abovebar, style = dir == 1 ? label.style_triangleup : label.style_triangledown, color = col, size = size.tiny, tooltip = tip))
     true
 
-// the one trade on the chart: the open one, or the last closed one for a while
-float keepBars  = keepClosedH * 3600.0 / timeframe.in_seconds()
-bool  trVisible = not na(tr) and (tr.isOpen or bar_index - tr.exitIdx <= keepBars)
-
 if barstate.islast
     clearDrawings()
     if okTf
         int   xEnd = bar_index + extendBars
         float a    = nz(atrV, high - low)
-        array<float> busy = array.new<float>()   // prices the trade already labels
+        array<float> busy = array.new<float>()   // prices the open trade already labels
 
-        if trVisible
-            bool  live  = tr.isOpen
+        // past trades: faded boxes + one tiny result tag each, oldest first so newer ones sit on top
+        int nPast  = past.size()
+        int nFirst = math.max(0, nPast - pastCount - (not na(tr) and tr.isOpen ? 1 : 0))
+        if pastCount > 0 and nPast > 0
+            for j = nFirst to nPast - 1
+                Trade pt = past.get(j)
+                if not pt.isOpen and pt.entryIdx > bar_index - 4999
+                    int   hits = hitCount(pt)
+                    int   xe   = math.max(pt.exitIdx, pt.entryIdx + 1)
+                    gBoxes.push(box.new(pt.entryIdx, math.max(pt.entry, pt.sl), xe, math.min(pt.entry, pt.sl), border_color = color(na), bgcolor = color.new(bearCol, hits > 0 ? 93 : 85)))
+                    if hits > 0
+                        float best = pt.tp.get(hits - 1)
+                        gBoxes.push(box.new(pt.entryIdx, math.max(pt.entry, best), xe, math.min(pt.entry, best), border_color = color(na), bgcolor = color.new(bullCol, 84)))
+                    string res  = hits > 0 ? "TP" + str.tostring(hits) : pt.outcome == "time exit" ? "time" : "SL"
+                    color  rCol = hits > 0 ? bullCol : pt.outcome == "time exit" ? color.gray : bearCol
+                    // tag hangs off the stop-side corner of the box, which is clear of the entry candles
+                    gLabels.push(label.new(pt.entryIdx, pt.sl, (pt.dir == 1 ? "▲ " : "▼ ") + res, style = pt.dir == 1 ? label.style_label_upper_left : label.style_label_lower_left, color = color(na), textcolor = rCol, size = size.tiny, tooltip = planText(pt)))
+
+        // the open trade: full lines and right-edge labels
+        if not na(tr) and tr.isOpen
             int   x1    = tr.entryIdx
-            int   x2    = live ? xEnd : math.max(tr.exitIdx, x1 + 3)
+            int   x2    = xEnd
             float lastP = tr.tp.last()
             bool  moved = tr.trailIdx >= 0 and tr.trail != tr.sl
-            gBoxes.push(box.new(x1, math.max(tr.entry, lastP), x2, math.min(tr.entry, lastP), border_color = color(na), bgcolor = color.new(bullCol, live ? 90 : 94)))
-            gBoxes.push(box.new(x1, math.max(tr.entry, tr.sl), x2, math.min(tr.entry, tr.sl), border_color = color(na), bgcolor = color.new(bearCol, live ? 86 : 92)))
+            gBoxes.push(box.new(x1, math.max(tr.entry, lastP), x2, math.min(tr.entry, lastP), border_color = color(na), bgcolor = color.new(bullCol, 90)))
+            gBoxes.push(box.new(x1, math.max(tr.entry, tr.sl), x2, math.min(tr.entry, tr.sl), border_color = color(na), bgcolor = color.new(bearCol, 86)))
             gLines.push(line.new(x1, tr.entry, x2, tr.entry, color = color.new(color.gray, 10)))
-            gLines.push(line.new(x1, tr.sl, x2, tr.sl, color = color.new(bearCol, moved ? 60 : 0), width = not live and str.startswith(tr.outcome, "stopped") ? 2 : 1))
-            string plan = (tr.dir == 1 ? "Long · " : "Short · ") + tr.why + "\nEntry " + str.tostring(tr.entry, format.mintick) + "\nSL " + str.tostring(tr.sl, format.mintick)
+            gLines.push(line.new(x1, tr.sl, x2, tr.sl, color = color.new(bearCol, moved ? 60 : 0)))
+            if moved
+                gLines.push(line.new(tr.trailIdx, tr.trail, x2, tr.trail, color = color.new(color.yellow, 25), style = line.style_dotted, width = 2))
+            marker(x1, tr.dir, tr.dir == 1 ? bullCol : bearCol, planText(tr))
+            string onStop = " · stop"
+            tag(x2, tr.entry, "ENTRY" + (moved and tr.trail == tr.entry ? onStop : ""), color.gray, tr.why + " · " + str.tostring(tr.entry, format.mintick))
+            tag(x2, tr.sl, "SL", color.new(bearCol, moved ? 50 : 0), str.tostring(tr.sl, format.mintick))
+            busy.push(tr.entry)
+            busy.push(tr.sl)
             for k = 0 to tr.tp.size() - 1
                 float tpx = tr.tp.get(k)
                 bool  h   = tr.hit.get(k)
                 gLines.push(line.new(x1, tpx, x2, tpx, color = color.new(bullCol, h ? 0 : 35), width = h ? 2 : 1))
-                plan += "\nTP" + str.tostring(k + 1) + " " + str.tostring(tpx, format.mintick) + " (" + tr.src.get(k) + ")" + (h ? " ✓" : "")
-            if moved
-                gLines.push(line.new(tr.trailIdx, tr.trail, x2, tr.trail, color = color.new(color.yellow, 25), style = line.style_dotted, width = 2))
-            marker(x1, tr.dir, tr.dir == 1 ? bullCol : bearCol, plan + (live ? "" : "\n" + tr.outcome))
-            // labels only while the trade is open: a closed trade keeps its lines, and the table says how it ended
-            if live
-                string onStop = " · stop"
-                tag(x2, tr.entry, "ENTRY" + (moved and tr.trail == tr.entry ? onStop : ""), color.gray, tr.why + " · " + str.tostring(tr.entry, format.mintick))
-                tag(x2, tr.sl, "SL", color.new(bearCol, moved ? 50 : 0), str.tostring(tr.sl, format.mintick))
-                busy.push(tr.entry)
-                busy.push(tr.sl)
-                for k = 0 to tr.tp.size() - 1
-                    float tpx = tr.tp.get(k)
-                    tag(x2, tpx, "TP" + str.tostring(k + 1) + (tr.hit.get(k) ? " ✓" : "") + (moved and tr.trail == tpx ? onStop : ""), bullCol, tr.src.get(k) + " · " + str.tostring(tpx, format.mintick))
-                    busy.push(tpx)
+                tag(x2, tpx, "TP" + str.tostring(k + 1) + (h ? " ✓" : "") + (moved and tr.trail == tpx ? onStop : ""), bullCol, tr.src.get(k) + " · " + str.tostring(tpx, format.mintick))
+                busy.push(tpx)
 
         // untaken levels, merged when close together, skipped where the trade already has a line
         if showLevels
@@ -420,14 +439,6 @@ if barstate.islast
             int xe = sA.active ? bar_index : sA.endIdx
             gBoxes.push(box.new(sA.startIdx, sA.hi, xe, sA.lo, border_color = color.new(asiaCol, 70), bgcolor = color.new(asiaCol, 93), text = "ASIA", text_color = color.new(asiaCol, 30), text_size = size.tiny, text_halign = text.align_left, text_valign = text.align_top))
 
-        // past trades as small markers (optional)
-        if showHistory
-            for pt in past
-                bool isShown = trVisible and pt.entryIdx == tr.entryIdx
-                if not isShown and pt.entryIdx > bar_index - 4999
-                    color c = pt.isOpen ? color.gray : hitCount(pt) > 0 ? color.new(bullCol, 20) : color.new(bearCol, 20)
-                    marker(pt.entryIdx, pt.dir, c, pt.why + (pt.outcome != "" ? " · " + pt.outcome : ""))
-
 // ───── status table (no running tallies)
 var table tb = table.new(position.top_right, 2, 2, bgcolor = color.new(#131722, 15), frame_color = color.new(#2a2e39, 0), frame_width = 1)
 if barstate.islast and showTable
@@ -442,8 +453,6 @@ if barstate.islast and showTable
     else if pDir != 0
         state := "Watching " + pName + " reclaim"
         stCol := color.silver
-    else if trVisible
-        state := (tr.dir == 1 ? "Long" : "Short") + " closed · " + tr.outcome
     string sessName = inAsia ? "Asia" : inLdn ? "London" : inNy ? "NY AM" : "Off-session"
     table.cell(tb, 0, 0, "Setup", text_color = color.gray, text_size = size.small, text_halign = text.align_left)
     table.cell(tb, 1, 0, state, text_color = stCol, text_size = size.small, text_halign = text.align_left)
