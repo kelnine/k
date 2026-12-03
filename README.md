@@ -94,6 +94,12 @@ fewer, trend-aligned setups.
     recalculates on scroll/zoom). Switch to fixed ATR spacing if you prefer.
   - HTF history is limited to what the chart has loaded.
 
+**Session Sweep Zones** (`pine/session-sweep-zones.pine`) is the lightweight
+Pine v6 script that came before the suite: session/PDH/PDL sweep → reclaim →
+entry, SL and up to four targets, with the same alerts. It shows only the
+current trade and today's untaken levels (merged when close), runs its logic
+on confirmed bars only and rebuilds its drawings on the last bar.
+
 ## Run it
 
 ```sh

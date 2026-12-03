@@ -1,0 +1,451 @@
+//@version=6
+// ─────────────────────────────────────────────────────────────────────────────
+// Session Sweep Zones — session-liquidity sweep & reclaim (clean layout)
+//
+//  Levels : Asia / London / NY AM highs & lows + previous day high/low, in
+//           New York time (trading day rolls at 18:00). Only levels that are
+//           still untaken are drawn; levels closer than X × ATR are merged.
+//  Signal : price runs an untaken level, then closes back through it within
+//           the reclaim window. Low swept → long. High swept → short.
+//  Plan   : entry = reclaim close, stop beyond the sweep extreme (+ ATR buffer,
+//           never closer than the min distance), up to 4 targets from opposing
+//           liquidity, topped up with R multiples.
+//  Manage : TP2 hit → stop to entry, TP3 hit → stop to TP1.
+//
+//  Clean by design: one trade on the chart (the open one, labelled at the
+//  right edge; or the last closed one, lines only, for a few hours), today's
+//  untaken levels only, no banners or running tallies. Hover the entry marker
+//  for the full plan. Every drawing is rebuilt on the last bar, so nothing
+//  piles up, and the logic only runs on confirmed bars, so signals do not
+//  repaint.
+// ─────────────────────────────────────────────────────────────────────────────
+indicator("Session Sweep Zones", "SSZ", overlay = true, max_lines_count = 100, max_boxes_count = 50, max_labels_count = 150)
+
+// ───── inputs
+grpS      = "Sessions"
+tz        = input.string("America/New_York", "Time zone", group = grpS)
+dayStartH = input.int(18, "Trading day starts (hour)", minval = 0, maxval = 23, group = grpS)
+asiaSess  = input.session("2000-0000", "Asia", group = grpS)
+ldnSess   = input.session("0200-0500", "London", group = grpS)
+nySess    = input.session("0930-1100", "NY AM", group = grpS)
+
+grpT       = "Setup"
+reclaimMin = input.int(120, "Reclaim window (minutes)", minval = 1, group = grpT)
+atrLen     = input.int(14, "ATR length", minval = 1, group = grpT)
+slBufAtr   = input.float(0.15, "Stop buffer beyond sweep (ATR)", minval = 0, step = 0.05, group = grpT)
+minRiskAtr = input.float(1.0, "Min stop distance (ATR)", minval = 0, step = 0.1, group = grpT)
+maxRiskAtr = input.float(4.0, "Max stop distance (ATR)", minval = 0.1, step = 0.1, group = grpT)
+minTpR     = input.float(1.0, "Nearest target at least (R)", minval = 0.1, step = 0.1, group = grpT)
+maxTpR     = input.float(8.0, "Ignore liquidity beyond (R)", minval = 1, step = 0.5, group = grpT)
+
+grpV        = "Display"
+showLevels  = input.bool(true, "Session levels", group = grpV)
+mergeAtr    = input.float(0.3, "Merge levels closer than (ATR)", minval = 0, step = 0.05, group = grpV)
+showAsiaBox = input.bool(false, "Today's Asia range box", group = grpV)
+showHistory = input.bool(false, "Past trades as small markers", group = grpV)
+keepClosedH = input.int(6, "Keep a closed trade visible (hours)", minval = 0, group = grpV)
+extendBars  = input.int(8, "Extend lines right (bars)", minval = 2, maxval = 50, group = grpV)
+showTable   = input.bool(true, "Status table", group = grpV)
+bullCol     = input.color(#26a69a, "Long / target", inline = "c1", group = grpV)
+bearCol     = input.color(#ef5350, "Short / stop", inline = "c1", group = grpV)
+levelCol    = input.color(#9598a1, "Levels", inline = "c2", group = grpV)
+asiaCol     = input.color(#ab47bc, "Asia box", inline = "c2", group = grpV)
+
+// ───── types (pure data — drawings are rebuilt on the last bar)
+type Sess
+    float hi
+    float lo
+    int   hiIdx    = -1
+    int   loIdx    = -1
+    int   startIdx = -1
+    int   endIdx   = -1
+    bool  active   = false
+
+type Level
+    string name
+    float  price
+    int    kind          // 1 = high, -1 = low
+    int    x1
+    bool   live = true
+
+type Trade
+    int           dir
+    string        why
+    float         entry
+    float         sl
+    float         trail
+    float         risk
+    int           entryIdx
+    array<float>  tp
+    array<string> src
+    array<bool>   hit
+    int           trailIdx = -1
+    int           exitIdx  = -1
+    bool          isOpen   = true
+    string        outcome  = ""
+
+// ───── helpers
+updSess(Sess s, bool inS, string nm, array<Level> lv) =>
+    if inS
+        if not s.active
+            s.active   := true
+            s.hi       := high
+            s.lo       := low
+            s.hiIdx    := bar_index
+            s.loIdx    := bar_index
+            s.startIdx := bar_index
+        else
+            if high > s.hi
+                s.hi    := high
+                s.hiIdx := bar_index
+            if low < s.lo
+                s.lo    := low
+                s.loIdx := bar_index
+    else if s.active
+        s.active := false
+        s.endIdx := bar_index - 1
+        lv.push(Level.new(nm + " H", s.hi, 1, s.hiIdx))
+        lv.push(Level.new(nm + " L", s.lo, -1, s.loIdx))
+    true
+
+hitCount(Trade t) =>
+    int c = 0
+    for h in t.hit
+        if h
+            c += 1
+    c
+
+openTrade(int dir, float ext, string swName, float aV, array<Level> lv) =>
+    float entry      = close
+    float structural = ext - dir * aV * slBufAtr
+    float floorSl    = entry - dir * aV * minRiskAtr
+    float sl         = dir == 1 ? math.min(structural, floorSl) : math.max(structural, floorSl)
+    float risk       = (entry - sl) * dir
+    Trade t = na
+    if risk > 0 and risk <= aV * maxRiskAtr
+        // candidate targets: opposing untaken liquidity, then plain R multiples
+        array<float>  cP = array.new<float>()
+        array<string> cS = array.new<string>()
+        array<float>  cR = array.new<float>()
+        for l in lv
+            if l.live and l.kind == dir
+                float rr = (l.price - entry) * dir / risk
+                if rr >= minTpR and rr <= maxTpR
+                    cP.push(l.price)
+                    cS.push(l.name)
+                    cR.push(rr)
+        for m = 1 to 6
+            if m >= minTpR
+                cP.push(entry + dir * m * risk)
+                cS.push(str.tostring(m) + "R")
+                cR.push(float(m))
+        array<float>  tp  = array.new<float>()
+        array<string> src = array.new<string>()
+        array<int> byR = cR.sort_indices(order.ascending)
+        for i in byR
+            float  p = cP.get(i)
+            string s = cS.get(i)
+            if tp.size() > 0
+                float lastR = (tp.last() - entry) * dir / risk
+                if cR.get(i) - lastR < 0.4
+                    // too close together: keep the liquidity level over a plain R multiple
+                    if str.endswith(src.last(), "R") and not str.endswith(s, "R")
+                        tp.set(tp.size() - 1, p)
+                        src.set(src.size() - 1, s)
+                    continue
+            tp.push(p)
+            src.push(s)
+            if tp.size() == 4
+                break
+        if tp.size() > 0
+            t := Trade.new(dir = dir, why = swName + " swept", entry = entry, sl = sl, trail = sl, risk = risk, entryIdx = bar_index, tp = tp, src = src, hit = array.new<bool>(tp.size(), false))
+    t
+
+closeTrade(Trade t, string why) =>
+    t.isOpen  := false
+    t.exitIdx := bar_index
+    t.outcome := why
+    true
+
+// ───── state
+okTf = timeframe.isintraday and timeframe.in_seconds() <= 3600
+atrV = ta.atr(atrLen)
+
+locMin  = hour(time, tz) * 60 + minute(time, tz)
+shifted = (locMin - dayStartH * 60 + 1440) % 1440
+newDay  = bar_index > 0 and (shifted < shifted[1] or time - time[1] >= 86400000)
+
+inAsia = not na(time(timeframe.period, asiaSess, tz))
+inLdn  = not na(time(timeframe.period, ldnSess, tz))
+inNy   = not na(time(timeframe.period, nySess, tz))
+
+reclaimBars = math.max(1, int(math.ceil(reclaimMin * 60.0 / timeframe.in_seconds())))
+maxHold     = math.max(4, int(math.round(86400.0 / timeframe.in_seconds())))
+
+var array<Level> levels   = array.new<Level>()
+var array<Trade> past     = array.new<Trade>()
+var Sess         sA       = Sess.new()
+var Sess         sL       = Sess.new()
+var Sess         sN       = Sess.new()
+var float        dHi      = na
+var float        dLo      = na
+var int          dHiIdx   = 0
+var int          dLoIdx   = 0
+var int          dayStart = 0
+
+var int    pDir  = 0
+var float  pLvl  = na
+var string pName = ""
+var int    pIdx  = 0
+var float  pExt  = na
+
+var Trade tr = na
+
+bool buySig  = false
+bool sellSig = false
+
+// ───── per-bar logic (confirmed bars only → no repaint)
+if okTf and barstate.isconfirmed
+    // trading-day rollover: yesterday's range becomes PDH / PDL
+    if newDay
+        levels.clear()
+        if not na(dHi)
+            levels.push(Level.new("PDH", dHi, 1, dHiIdx))
+            levels.push(Level.new("PDL", dLo, -1, dLoIdx))
+        dHi      := high
+        dLo      := low
+        dHiIdx   := bar_index
+        dLoIdx   := bar_index
+        dayStart := bar_index
+        pDir     := 0
+    else
+        if na(dHi) or high > dHi
+            dHi    := high
+            dHiIdx := bar_index
+        if na(dLo) or low < dLo
+            dLo    := low
+            dLoIdx := bar_index
+
+    updSess(sA, inAsia, "ASIA", levels)
+    updSess(sL, inLdn, "LDN", levels)
+    updSess(sN, inNy, "NYAM", levels)
+
+    // manage the open trade (stop checked first when both are inside one bar)
+    if not na(tr) and tr.isOpen and bar_index > tr.entryIdx
+        int n    = tr.tp.size()
+        int hits = hitCount(tr)
+        float adverse = tr.dir == 1 ? low : high
+        if (adverse - tr.trail) * tr.dir <= 0
+            closeTrade(tr, hits >= 2 ? "trailed out" : hits == 1 ? "stopped after TP1" : "stopped")
+        else
+            float fav = tr.dir == 1 ? high : low
+            for k = 0 to n - 1
+                if not tr.hit.get(k)
+                    if (fav - tr.tp.get(k)) * tr.dir < 0
+                        break
+                    tr.hit.set(k, true)
+                    hits += 1
+            if hits == n
+                closeTrade(tr, "all targets")
+            else
+                if hits >= 2
+                    float newTrail = tr.entry
+                    if hits >= 3
+                        newTrail := tr.tp.get(hits - 3)
+                    if (newTrail - tr.trail) * tr.dir > 0
+                        tr.trail    := newTrail
+                        tr.trailIdx := bar_index
+                if bar_index - tr.entryIdx >= maxHold
+                    closeTrade(tr, "time exit")
+
+    // sweeps of live, untaken levels
+    float  swLo  = na
+    string swLoN = ""
+    float  swHi  = na
+    string swHiN = ""
+    for lv in levels
+        if lv.live
+            if lv.kind == -1 and low < lv.price
+                lv.live := false
+                if na(swLo) or lv.price < swLo
+                    swLo  := lv.price
+                    swLoN := lv.name
+            else if lv.kind == 1 and high > lv.price
+                lv.live := false
+                if na(swHi) or lv.price > swHi
+                    swHi  := lv.price
+                    swHiN := lv.name
+
+    if not na(swLo) and not na(swHi)
+        pDir := 0     // outside bar through both sides: no read
+    else if not na(swLo)
+        pDir  := 1
+        pLvl  := swLo
+        pName := swLoN
+        pIdx  := bar_index
+        pExt  := low
+    else if not na(swHi)
+        pDir  := -1
+        pLvl  := swHi
+        pName := swHiN
+        pIdx  := bar_index
+        pExt  := high
+
+    // reclaim → new trade (one at a time)
+    if pDir != 0
+        pExt := pDir == 1 ? math.min(pExt, low) : math.max(pExt, high)
+        bool reclaimed = pDir == 1 ? close > pLvl : close < pLvl
+        if reclaimed
+            if na(tr) or not tr.isOpen
+                Trade nt = openTrade(pDir, pExt, pName, atrV, levels)
+                if not na(nt)
+                    tr := nt
+                    past.push(nt)
+                    if past.size() > 60
+                        past.shift()
+                    buySig  := pDir == 1
+                    sellSig := pDir == -1
+                    string msg = (pDir == 1 ? "BUY " : "SELL ") + syminfo.ticker + " · " + pName + " swept · entry " + str.tostring(nt.entry, format.mintick) + " · SL " + str.tostring(nt.sl, format.mintick)
+                    for k = 0 to nt.tp.size() - 1
+                        msg += " · TP" + str.tostring(k + 1) + " " + str.tostring(nt.tp.get(k), format.mintick)
+                    alert(msg, alert.freq_once_per_bar_close)
+            pDir := 0
+        else if bar_index - pIdx >= reclaimBars
+            pDir := 0
+
+alertcondition(buySig, "SSZ Buy", "Session Sweep Zones: BUY {{ticker}} @ {{close}}")
+alertcondition(sellSig, "SSZ Sell", "Session Sweep Zones: SELL {{ticker}} @ {{close}}")
+
+// ───── drawing: everything is deleted and rebuilt on the last bar
+var array<line>  gLines  = array.new<line>()
+var array<box>   gBoxes  = array.new<box>()
+var array<label> gLabels = array.new<label>()
+
+clearDrawings() =>
+    for x in gLines
+        x.delete()
+    for x in gBoxes
+        x.delete()
+    for x in gLabels
+        x.delete()
+    gLines.clear()
+    gBoxes.clear()
+    gLabels.clear()
+    true
+
+tag(int x, float y, string txt, color col, string tip) =>
+    gLabels.push(label.new(x, y, txt, style = label.style_label_left, color = color(na), textcolor = col, size = size.small, tooltip = tip))
+    true
+
+marker(int x, int dir, color col, string tip) =>
+    gLabels.push(label.new(x, na, "", yloc = dir == 1 ? yloc.belowbar : yloc.abovebar, style = dir == 1 ? label.style_triangleup : label.style_triangledown, color = col, size = size.tiny, tooltip = tip))
+    true
+
+// the one trade on the chart: the open one, or the last closed one for a while
+float keepBars  = keepClosedH * 3600.0 / timeframe.in_seconds()
+bool  trVisible = not na(tr) and (tr.isOpen or bar_index - tr.exitIdx <= keepBars)
+
+if barstate.islast
+    clearDrawings()
+    if okTf
+        int   xEnd = bar_index + extendBars
+        float a    = nz(atrV, high - low)
+        array<float> busy = array.new<float>()   // prices the trade already labels
+
+        if trVisible
+            bool  live  = tr.isOpen
+            int   x1    = tr.entryIdx
+            int   x2    = live ? xEnd : math.max(tr.exitIdx, x1 + 3)
+            float lastP = tr.tp.last()
+            bool  moved = tr.trailIdx >= 0 and tr.trail != tr.sl
+            gBoxes.push(box.new(x1, math.max(tr.entry, lastP), x2, math.min(tr.entry, lastP), border_color = color(na), bgcolor = color.new(bullCol, live ? 90 : 94)))
+            gBoxes.push(box.new(x1, math.max(tr.entry, tr.sl), x2, math.min(tr.entry, tr.sl), border_color = color(na), bgcolor = color.new(bearCol, live ? 86 : 92)))
+            gLines.push(line.new(x1, tr.entry, x2, tr.entry, color = color.new(color.gray, 10)))
+            gLines.push(line.new(x1, tr.sl, x2, tr.sl, color = color.new(bearCol, moved ? 60 : 0), width = not live and str.startswith(tr.outcome, "stopped") ? 2 : 1))
+            string plan = (tr.dir == 1 ? "Long · " : "Short · ") + tr.why + "\nEntry " + str.tostring(tr.entry, format.mintick) + "\nSL " + str.tostring(tr.sl, format.mintick)
+            for k = 0 to tr.tp.size() - 1
+                float tpx = tr.tp.get(k)
+                bool  h   = tr.hit.get(k)
+                gLines.push(line.new(x1, tpx, x2, tpx, color = color.new(bullCol, h ? 0 : 35), width = h ? 2 : 1))
+                plan += "\nTP" + str.tostring(k + 1) + " " + str.tostring(tpx, format.mintick) + " (" + tr.src.get(k) + ")" + (h ? " ✓" : "")
+            if moved
+                gLines.push(line.new(tr.trailIdx, tr.trail, x2, tr.trail, color = color.new(color.yellow, 25), style = line.style_dotted, width = 2))
+            marker(x1, tr.dir, tr.dir == 1 ? bullCol : bearCol, plan + (live ? "" : "\n" + tr.outcome))
+            // labels only while the trade is open: a closed trade keeps its lines, and the table says how it ended
+            if live
+                string onStop = " · stop"
+                tag(x2, tr.entry, "ENTRY" + (moved and tr.trail == tr.entry ? onStop : ""), color.gray, tr.why + " · " + str.tostring(tr.entry, format.mintick))
+                tag(x2, tr.sl, "SL", color.new(bearCol, moved ? 50 : 0), str.tostring(tr.sl, format.mintick))
+                busy.push(tr.entry)
+                busy.push(tr.sl)
+                for k = 0 to tr.tp.size() - 1
+                    float tpx = tr.tp.get(k)
+                    tag(x2, tpx, "TP" + str.tostring(k + 1) + (tr.hit.get(k) ? " ✓" : "") + (moved and tr.trail == tpx ? onStop : ""), bullCol, tr.src.get(k) + " · " + str.tostring(tpx, format.mintick))
+                    busy.push(tpx)
+
+        // untaken levels, merged when close together, skipped where the trade already has a line
+        if showLevels
+            array<float> px  = array.new<float>()
+            array<int>   idx = array.new<int>()
+            for [i, lv] in levels
+                if lv.live
+                    px.push(lv.price)
+                    idx.push(i)
+            int n = px.size()
+            if n > 0
+                array<int> ord = px.sort_indices(order.ascending)
+                float thr = mergeAtr * a
+                int k = 0
+                while k < n
+                    Level  head  = levels.get(idx.get(ord.get(k)))
+                    string names = head.name
+                    int    x1    = head.x1
+                    int    j     = k + 1
+                    while j < n and px.get(ord.get(j)) - head.price <= thr
+                        Level other = levels.get(idx.get(ord.get(j)))
+                        names += " · " + other.name
+                        x1 := math.min(x1, other.x1)
+                        j += 1
+                    bool covered = false
+                    for b in busy
+                        if math.abs(b - head.price) <= math.max(thr, 0.35 * a)
+                            covered := true
+                    if not covered
+                        gLines.push(line.new(math.max(x1, bar_index - 4999), head.price, xEnd, head.price, color = color.new(levelCol, 40), style = line.style_dashed))
+                        tag(xEnd, head.price, names, color.new(levelCol, 0), str.tostring(head.price, format.mintick))
+                    k := j
+
+        // today's Asia range (optional)
+        if showAsiaBox and sA.startIdx >= dayStart and (sA.active or sA.endIdx >= sA.startIdx)
+            int xe = sA.active ? bar_index : sA.endIdx
+            gBoxes.push(box.new(sA.startIdx, sA.hi, xe, sA.lo, border_color = color.new(asiaCol, 70), bgcolor = color.new(asiaCol, 93), text = "ASIA", text_color = color.new(asiaCol, 30), text_size = size.tiny, text_halign = text.align_left, text_valign = text.align_top))
+
+        // past trades as small markers (optional)
+        if showHistory
+            for pt in past
+                bool isShown = trVisible and pt.entryIdx == tr.entryIdx
+                if not isShown and pt.entryIdx > bar_index - 4999
+                    color c = pt.isOpen ? color.gray : hitCount(pt) > 0 ? color.new(bullCol, 20) : color.new(bearCol, 20)
+                    marker(pt.entryIdx, pt.dir, c, pt.why + (pt.outcome != "" ? " · " + pt.outcome : ""))
+
+// ───── status table (no running tallies)
+var table tb = table.new(position.top_right, 2, 2, bgcolor = color.new(#131722, 15), frame_color = color.new(#2a2e39, 0), frame_width = 1)
+if barstate.islast and showTable
+    table.clear(tb, 0, 0, 1, 1)
+    string state = "Waiting for sweep"
+    color  stCol = color.gray
+    if not okTf
+        state := "Use 1h or lower"
+    else if not na(tr) and tr.isOpen
+        state := (tr.dir == 1 ? "Long · " : "Short · ") + str.tostring(hitCount(tr)) + "/" + str.tostring(tr.tp.size()) + " TP"
+        stCol := tr.dir == 1 ? bullCol : bearCol
+    else if pDir != 0
+        state := "Watching " + pName + " reclaim"
+        stCol := color.silver
+    else if trVisible
+        state := (tr.dir == 1 ? "Long" : "Short") + " closed · " + tr.outcome
+    string sessName = inAsia ? "Asia" : inLdn ? "London" : inNy ? "NY AM" : "Off-session"
+    table.cell(tb, 0, 0, "Setup", text_color = color.gray, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 0, state, text_color = stCol, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 0, 1, "Session", text_color = color.gray, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 1, sessName, text_color = color.silver, text_size = size.small, text_halign = text.align_left)
