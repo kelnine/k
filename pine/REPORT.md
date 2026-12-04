@@ -165,3 +165,31 @@ GG Charts runs Pine v6 but rejects scripts over 64 KB, and the main build is abo
 * **Removed:** the Volume Profile module (section 3, which is off by default) and the `alert()` delivery block with its section-9 toggles. All 26 `alertcondition()` entries are kept.
 * **Stripped:** comments, tooltips and status-line display arguments. Wrapped lines are joined and optional spaces around operators are dropped.
 * **Unchanged:** every other calculation, input default and signal is identical to the TradingView build.
+
+## 9. OpenMarket (wrun) edition
+
+File: `pine/AIO_Trading_Suite_K_OpenMarket.ts`. OpenMarket does not run Pine. Its automatic converter dropped most of the modules, so this is a hand port to wrun, OpenMarket's TypeScript/AssemblyScript language.
+
+**Status.** The file was type-checked locally with the AssemblyScript compiler, against stand-ins written from the wrun documentation, and passes with no errors. It has **not** been compiled by OpenMarket's editor or run on a chart. The first editor build may report errors that the local check cannot see. These would come from kit signatures the docs leave vague: the font size and label size argument types, and `"@param"` colour references inside the table and colour ladders.
+
+**Ported:** MTF trend dashboard, FVG zones, the three 15m opening ranges, EMA 9/20 with fill, auto trendlines (breakout and retest), 4H supply and demand, the EMA 200 high/close ribbon, the 8 signal marks, and all 26 alert conditions as declared `alert()`s.
+
+**Differences from the Pine build:**
+* **Not ported:**
+  * The volume profile (OpenMarket has native profiles).
+  * The Pine `alert()` switchboard. Each event is its own alert instead.
+  * Swing markers, the bar countdown, the ticker in the dashboard header (it shows the chart timeframe instead), and the ribbon transparency inputs.
+* **MTF rows:** the timeframes are fixed (1m 3m 5m 15m 1H 4H 1D 1W), and each row can be switched on or off. Rows finer than the chart are always hidden, which is the Lite behaviour, now also used in Standard. Only closed-candle values are shown; there is no Live mode. Higher-timeframe data comes from `candles.cells` streams of closed candles, so it cannot repaint.
+* **ORB sessions:** the London mode choice is gone. Each range is a session input with a time zone, so London timing is set by editing the session.
+* **Signals:** not gated on bar close, because `bar.isClosed()` is not allowed in alert-compatible scripts. History is identical, but the forming bar can show a provisional mark. Set alerts to **Once per bar close**.
+* **Trendlines:** the pivot search-window optimisation was removed. Scans are bounded by a 1100-bar history ring and a pool of 64 lines, to stay within the 20 s run limit.
+
+**Risks:**
+* **Download budget.** The 7 candle streams count toward OpenMarket's 1 MB download budget per indicator. If the build warns, switch off the rows you do not need, or use a timeframe where the finer streams are not fetched.
+* **Indicator limit.** Extra data sources may count toward the plan's per-chart indicator limit.
+* **Alerts.** If OpenMarket refuses alerts on scripts that use streams, the alerts would need a stream-free variant.
+
+**How to test:**
+1. Paste the file into OpenMarket's script editor and press Run.
+2. If it reports errors, use **Copy for LLM** and send me the output.
+3. Once it builds, compare a 15m chart against TradingView. Check the dashboard rows, the FVG boxes, the ORB levels and the marks on closed bars.
