@@ -182,6 +182,7 @@ File: `pine/AIO_Trading_Suite_K_OpenMarket.ts`. OpenMarket does not run Pine. It
 * **MTF rows:** the timeframes are fixed (1m 3m 5m 15m 1H 4H 1D 1W), and each row can be switched on or off. Rows finer than the chart are always hidden, which is the Lite behaviour, now also used in Standard. Only closed-candle values are shown; there is no Live mode. Higher-timeframe data comes from `candles.cells` streams of closed candles, so it cannot repaint.
 * **ORB sessions:** the London mode choice is gone. Each range is a session input with a time zone, so London timing is set by editing the session.
 * **Signals:** not gated on bar close, because `bar.isClosed()` is not allowed in alert-compatible scripts. History is identical, but the forming bar can show a provisional mark. Set alerts to **Once per bar close**.
+* **Dashboard colours:** the ribbon row text in the dashboard uses the default green / red (`#4CAF50` / `#F44336`); OpenMarket tables only accept fixed colours, so changing the ribbon colour inputs does not recolour that row.
 * **Trendlines:** the pivot search-window optimisation was removed. Scans are bounded by a 1100-bar history ring and a pool of 64 lines, to stay within the 20 s run limit.
 
 **Risks:**
