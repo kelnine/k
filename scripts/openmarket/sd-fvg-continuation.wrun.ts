@@ -83,6 +83,7 @@ const zGap = new StaticArray<bool>(MAXZ);
 const zAlive = new StaticArray<bool>(MAXZ);
 const zTraded = new StaticArray<bool>(MAXZ);
 const zDrawn = new StaticArray<bool>(MAXZ);
+handles.box({ color: "#787b86", opacity: 0.25, borderWidth: 1 });
 const zoneBox: BoxHandle[] = [
   draw.box(0), draw.box(1), draw.box(2), draw.box(3), draw.box(4), draw.box(5), draw.box(6), draw.box(7),
   draw.box(8), draw.box(9), draw.box(10), draw.box(11), draw.box(12), draw.box(13), draw.box(14), draw.box(15),
