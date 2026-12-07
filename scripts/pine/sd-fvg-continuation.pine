@@ -1,0 +1,277 @@
+//@version=6
+// ─────────────────────────────────────────────────────────────────────────────
+//  Supply/Demand + FVG Continuation  (SD-FVG)
+//
+//  The setup: wait for a structure break (BOS / CHoCH), mark the supply zone
+//  the move came from (last up-candle before a bearish break; mirrored for
+//  demand), then sell retraces into that zone, or into the fair value gaps the
+//  sell-off leaves behind. The stop goes above the zone, the target is an R
+//  multiple, and the stop trails down behind each new gap the move prints.
+//  Longs are the mirror image.
+//
+//  Built for index futures (NQ / MNQ / ES) on 30s–5m charts, but symbol-agnostic.
+// ─────────────────────────────────────────────────────────────────────────────
+strategy("Supply/Demand + FVG Continuation", shorttitle = "SD-FVG", overlay = true,
+     pyramiding = 0, default_qty_type = strategy.fixed, default_qty_value = 3,
+     initial_capital = 50000, currency = currency.USD,
+     commission_type = strategy.commission.cash_per_contract, commission_value = 2.25,
+     slippage = 1, max_bars_back = 200,
+     max_boxes_count = 500, max_lines_count = 200, max_labels_count = 200)
+
+// ── Inputs ───────────────────────────────────────────────────────────────────
+grpS = "Structure & zones"
+swingLen   = input.int(5, "Swing pivot length", minval = 1, maxval = 20, group = grpS)
+obLookback = input.int(10, "Order-block lookback (bars)", minval = 1, maxval = 50, group = grpS)
+zoneMaxAge = input.int(300, "Zone / gap max age (bars)", minval = 10, group = grpS)
+fvgMinAtr  = input.float(0.1, "Min FVG size (× ATR)", minval = 0.0, step = 0.05, group = grpS)
+
+grpT = "Trade"
+dirMode    = input.string("Both", "Direction", options = ["Both", "Short only", "Long only"], group = grpT)
+entryMode  = input.string("Zone + FVG", "Enter on retrace into", options = ["Zone + FVG", "Zone", "FVG"], group = grpT)
+atrLen     = input.int(14, "ATR length", minval = 1, group = grpT)
+stopBuf    = input.float(0.25, "Stop buffer (× ATR)", minval = 0.0, step = 0.05, group = grpT)
+rr         = input.float(3.0, "Target (R multiple)", minval = 0.5, step = 0.25, group = grpT)
+beAtR      = input.float(1.0, "Move stop to breakeven at R (0 = off)", minval = 0.0, step = 0.25, group = grpT)
+trailFvg   = input.bool(true, "Trail stop behind each new FVG", group = grpT)
+maxTrades  = input.int(3, "Max trades per day", minval = 1, group = grpT)
+useSession = input.bool(false, "Only take entries inside session", group = grpT)
+sess       = input.session("0930-1600", "Session (New York time)", group = grpT)
+
+grpV = "Visuals"
+showZones  = input.bool(true, "Show supply / demand zones", group = grpV)
+showFvg    = input.bool(true, "Show fair value gaps", group = grpV)
+showStruct = input.bool(true, "Show BOS / CHoCH", group = grpV)
+supplyCol  = input.color(color.new(#f23645, 75), "Supply zone", group = grpV)
+demandCol  = input.color(color.new(#089981, 75), "Demand zone", group = grpV)
+bearGapCol = input.color(color.new(#787b86, 70), "Bearish FVG", group = grpV)
+bullGapCol = input.color(color.new(#5d606b, 70), "Bullish FVG", group = grpV)
+
+// ── Types & helpers ──────────────────────────────────────────────────────────
+type Zone
+    float top
+    float bot
+    int   dir            // -1 = supply / bearish gap, +1 = demand / bullish gap
+    int   born
+    bool  isGap  = false
+    bool  traded = false
+    box   bx     = na
+
+method kill(Zone z) =>
+    if not na(z.bx)
+        z.bx.delete()
+    z
+
+newZoneBox(int left, float top, float bot, color col, string txt) =>
+    box.new(left, top, bar_index, bot, border_color = col, border_width = 1, bgcolor = col,
+         text = txt, text_size = size.tiny, text_color = color.new(color.white, 30),
+         text_halign = text.align_right, text_valign = text.align_center)
+
+var array<Zone> zones = array.new<Zone>()
+MAX_ZONES = 60
+
+addZone(Zone z) =>
+    zones.push(z)
+    if zones.size() > MAX_ZONES
+        zones.shift().kill()
+
+// ── Core series ──────────────────────────────────────────────────────────────
+atr = ta.atr(atrLen)
+ph  = ta.pivothigh(high, swingLen, swingLen)
+pl  = ta.pivotlow(low, swingLen, swingLen)
+
+bool allowShort = dirMode != "Long only"
+bool allowLong  = dirMode != "Short only"
+bool useZones   = entryMode != "FVG"
+bool useGaps    = entryMode != "Zone"
+bool inSess     = not useSession or not na(time(timeframe.period, sess, "America/New_York"))
+
+var int tradesToday = 0
+if timeframe.change("D")
+    tradesToday := 0
+
+// ── Market structure ─────────────────────────────────────────────────────────
+var float swingHi    = na
+var float swingLo    = na
+var int   swingHiBar = na
+var int   swingLoBar = na
+var bool  hiTaken    = true
+var bool  loTaken    = true
+var int   trend      = 0
+
+if not na(ph)
+    swingHi    := ph
+    swingHiBar := bar_index - swingLen
+    hiTaken    := false
+if not na(pl)
+    swingLo    := pl
+    swingLoBar := bar_index - swingLen
+    loTaken    := false
+
+bool bearBreak = not loTaken and close < swingLo
+bool bullBreak = not hiTaken and close > swingHi
+
+if bearBreak
+    loTaken := true
+    string tag = trend > 0 ? "CHoCH" : "BOS"
+    trend := -1
+    if showStruct
+        line.new(swingLoBar, swingLo, bar_index, swingLo, color = #f23645, style = line.style_dashed)
+        label.new(math.round((swingLoBar + bar_index) / 2), swingLo, tag, style = label.style_label_up,
+             color = color.new(color.black, 100), textcolor = #f23645, size = size.tiny)
+    // Supply = last up-close candle before the break (fallback: highest-high candle)
+    int idx = -1
+    for i = 1 to obLookback
+        if close[i] > open[i]
+            idx := i
+            break
+    if idx < 0
+        idx := 1
+        if obLookback > 1
+            for i = 2 to obLookback
+                if high[i] > high[idx]
+                    idx := i
+    float zt = high[idx]
+    float zb = low[idx]
+    addZone(Zone.new(zt, zb, -1, bar_index, false, false,
+         showZones ? newZoneBox(bar_index - idx, zt, zb, supplyCol, "Supply") : na))
+
+if bullBreak
+    hiTaken := true
+    string tag = trend < 0 ? "CHoCH" : "BOS"
+    trend := 1
+    if showStruct
+        line.new(swingHiBar, swingHi, bar_index, swingHi, color = #089981, style = line.style_dashed)
+        label.new(math.round((swingHiBar + bar_index) / 2), swingHi, tag, style = label.style_label_down,
+             color = color.new(color.black, 100), textcolor = #089981, size = size.tiny)
+    // Demand = last down-close candle before the break (fallback: lowest-low candle)
+    int idx = -1
+    for i = 1 to obLookback
+        if close[i] < open[i]
+            idx := i
+            break
+    if idx < 0
+        idx := 1
+        if obLookback > 1
+            for i = 2 to obLookback
+                if low[i] < low[idx]
+                    idx := i
+    float zt = high[idx]
+    float zb = low[idx]
+    addZone(Zone.new(zt, zb, 1, bar_index, false, false,
+         showZones ? newZoneBox(bar_index - idx, zt, zb, demandCol, "Demand") : na))
+
+// ── Trade state ──────────────────────────────────────────────────────────────
+var float stopPx  = na
+var float tpPx    = na
+var float riskPts = na
+var bool  beDone  = false
+
+// ── Fair value gaps (+ trailing the stop behind fresh gaps) ──────────────────
+bool bearGap = high < low[2] and (low[2] - high) >= fvgMinAtr * atr
+bool bullGap = low > high[2] and (low - high[2]) >= fvgMinAtr * atr
+
+if bearGap
+    addZone(Zone.new(low[2], high, -1, bar_index, true, false,
+         showFvg ? newZoneBox(bar_index - 2, low[2], high, bearGapCol, "FVG") : na))
+    if trailFvg and strategy.position_size < 0
+        stopPx := math.min(stopPx, low[2] + atr * stopBuf)
+
+if bullGap
+    addZone(Zone.new(low, high[2], 1, bar_index, true, false,
+         showFvg ? newZoneBox(bar_index - 2, low, high[2], bullGapCol, "FVG") : na))
+    if trailFvg and strategy.position_size > 0
+        stopPx := math.max(stopPx, high[2] - atr * stopBuf)
+
+// ── Manage the open position ─────────────────────────────────────────────────
+if strategy.position_size < 0
+    float avg = strategy.position_avg_price
+    if beAtR > 0 and not beDone and low <= avg - riskPts * beAtR
+        stopPx := math.min(stopPx, avg)
+        beDone := true
+    strategy.exit("Short exit", "Short", stop = stopPx, limit = tpPx)
+else if strategy.position_size > 0
+    float avg = strategy.position_avg_price
+    if beAtR > 0 and not beDone and high >= avg + riskPts * beAtR
+        stopPx := math.max(stopPx, avg)
+        beDone := true
+    strategy.exit("Long exit", "Long", stop = stopPx, limit = tpPx)
+
+// ── Walk zones: entries, mitigation, expiry ──────────────────────────────────
+bool  flat     = strategy.position_size == 0
+bool  canShort = flat and allowShort and inSess and tradesToday < maxTrades and not na(atr)
+bool  canLong  = flat and allowLong  and inSess and tradesToday < maxTrades and not na(atr)
+bool  goShort  = false
+bool  goLong   = false
+bool  shortFired = false
+bool  longFired  = false
+float sigStop  = na
+
+if zones.size() > 0
+    for i = zones.size() - 1 to 0
+        Zone z = zones.get(i)
+        bool usable = z.isGap ? useGaps : useZones
+        bool dead = false
+        if z.dir < 0
+            // Retrace into supply / bearish gap that rejects with a red candle
+            if canShort and not goShort and usable and not z.traded and trend < 0 and z.born < bar_index and high >= z.bot and close < z.top and close < open
+                goShort  := true
+                sigStop  := math.max(z.top, high)
+                z.traded := true
+            dead := z.isGap ? high >= z.top : close > z.top
+        else
+            // Retrace into demand / bullish gap that rejects with a green candle
+            if canLong and not goLong and usable and not z.traded and trend > 0 and z.born < bar_index and low <= z.top and close > z.bot and close > open
+                goLong   := true
+                sigStop  := math.min(z.bot, low)
+                z.traded := true
+            dead := z.isGap ? low <= z.bot : close < z.bot
+        if dead or bar_index - z.born > zoneMaxAge
+            zones.remove(i).kill()
+        else if not na(z.bx)
+            z.bx.set_right(bar_index)
+
+// ── Entries ──────────────────────────────────────────────────────────────────
+if goShort
+    float stp  = sigStop + atr * stopBuf
+    float risk = stp - close
+    if risk > 0
+        stopPx  := stp
+        tpPx    := close - risk * rr
+        riskPts := risk
+        beDone  := false
+        tradesToday += 1
+        shortFired := true
+        strategy.entry("Short", strategy.short)
+        strategy.exit("Short exit", "Short", stop = stopPx, limit = tpPx)
+        alert(syminfo.ticker + " SD-FVG SHORT @ " + str.tostring(close, format.mintick) + "  stop " + str.tostring(stopPx, format.mintick) + "  target " + str.tostring(tpPx, format.mintick), alert.freq_once_per_bar_close)
+
+if goLong
+    float stp  = sigStop - atr * stopBuf
+    float risk = close - stp
+    if risk > 0
+        stopPx  := stp
+        tpPx    := close + risk * rr
+        riskPts := risk
+        beDone  := false
+        tradesToday += 1
+        longFired := true
+        strategy.entry("Long", strategy.long)
+        strategy.exit("Long exit", "Long", stop = stopPx, limit = tpPx)
+        alert(syminfo.ticker + " SD-FVG LONG @ " + str.tostring(close, format.mintick) + "  stop " + str.tostring(stopPx, format.mintick) + "  target " + str.tostring(tpPx, format.mintick), alert.freq_once_per_bar_close)
+
+// ── Plots ────────────────────────────────────────────────────────────────────
+bool showLevels = strategy.position_size != 0 or shortFired or longFired
+plot(showLevels ? stopPx : na, "Stop",   color = #f23645, linewidth = 1, style = plot.style_linebr)
+plot(showLevels ? tpPx   : na, "Target", color = #089981, linewidth = 1, style = plot.style_linebr)
+plotshape(shortFired, "Short signal", shape.triangledown, location.abovebar, #f23645, size = size.tiny)
+plotshape(longFired,  "Long signal",  shape.triangleup,   location.belowbar, #089981, size = size.tiny)
+
+var table hud = table.new(position.top_right, 2, 3, bgcolor = color.new(#131722, 15), border_width = 1)
+if barstate.islast
+    hud.cell(0, 0, "Trend", text_color = color.gray, text_size = size.small)
+    hud.cell(1, 0, trend < 0 ? "Bearish" : trend > 0 ? "Bullish" : "—",
+         text_color = trend < 0 ? #f23645 : trend > 0 ? #089981 : color.gray, text_size = size.small)
+    hud.cell(0, 1, "Zones / gaps", text_color = color.gray, text_size = size.small)
+    hud.cell(1, 1, str.tostring(zones.size()), text_color = color.white, text_size = size.small)
+    hud.cell(0, 2, "Trades today", text_color = color.gray, text_size = size.small)
+    hud.cell(1, 2, str.tostring(tradesToday) + " / " + str.tostring(maxTrades), text_color = color.white, text_size = size.small)
