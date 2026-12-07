@@ -24,7 +24,6 @@ strategy({
   qtyValue: 3,
   pyramiding: 1,
   fillModel: "pathHeuristic",
-  bracketsOnEntryBar: true,
 });
 
 // ── Settings ─────────────────────────────────────────────────────────────────
@@ -32,7 +31,7 @@ param.int("swing_len", 5, { min: 1, max: 20, label: "Swing pivot length" });
 param.int("ob_lookback", 10, { min: 1, max: 50, label: "Order-block lookback (bars)" });
 param.int("zone_max_age", 300, { min: 10, max: 5000, label: "Zone / gap max age (bars)" });
 param.number("fvg_min_atr", 0.1, { min: 0, max: 5, step: 0.05, label: "Min FVG size (x ATR)" });
-param.choice("direction", ["Both", "Short only", "Long only"], "Both");
+param.choice("direction", ["Both", "Short", "Long"], "Both");
 param.choice("entry_on", ["Zone + FVG", "Zone", "FVG"], "Zone + FVG");
 param.int("atr_len", 14, { min: 1, max: 200, label: "ATR length" });
 param.number("stop_buf", 0.25, { min: 0, max: 5, step: 0.05, label: "Stop buffer (x ATR)" });
@@ -133,12 +132,10 @@ function onStart(): void {
   obLookback = i32(p_ob_lookback());
   maxAge = i32(p_zone_max_age());
   fvgMinAtr = p_fvg_min_atr();
-  const dir = i32(p_direction());     // 0 Both, 1 Short only, 2 Long only
-  allowShort = dir != 2;
-  allowLong = dir != 1;
-  const mode = i32(p_entry_on());     // 0 Zone + FVG, 1 Zone, 2 FVG
-  useZones = mode != 2;
-  useGaps = mode != 1;
+  allowShort = p_direction() != pc_direction_long;
+  allowLong = p_direction() != pc_direction_short;
+  useZones = p_entry_on() != pc_entry_on_fvg;
+  useGaps = p_entry_on() != pc_entry_on_zone;
   stopBuf = p_stop_buf();
   rr = p_rr();
   beAtR = p_be_at_r();
