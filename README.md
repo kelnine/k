@@ -18,6 +18,13 @@ fully custom canvas rendering engine, with no third-party charting library.
   structure (HH/HL/LH/LL), BOS/CHoCH market-structure breaks, order blocks and
   fair-value-gap zones (auto-extended until mitigated/filled), and equal-high/low
   liquidity pools, with a live trend read-out in the legend.
+- **Breakout Confluence** — port of the "Combined Breakout Confluence v1.1"
+  Pine Script: volatility-channel breakouts armed into LONG/SHORT signals by a
+  weighted confluence score (anchored regression, CISD, swing structure,
+  confirmed HTF/MTF CISD, estimated flow, volume, RSI, sweeps, displacement,
+  supply/demand retests), with an ATR- or channel-based stop and target map.
+  HTF/MTF are resampled from the loaded candles (last completed bar only, so no
+  repainting). `runConfluence()` also returns the signal list for reuse.
 - **Drawing tools** — trendlines, horizontal levels, Fibonacci retracements, and
   text notes. Select, drag, re-anchor endpoints, delete with `Del`. Saved per
   symbol in `localStorage`.

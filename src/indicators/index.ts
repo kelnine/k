@@ -1,5 +1,6 @@
 import type { Candle } from '../data/types'
 import { makeSmc } from './smc'
+import { makeConfluence } from './confluence'
 
 export type PlotStyle = 'line' | 'hist'
 
@@ -49,6 +50,8 @@ export interface ShapeMarker {
   text: string
   color: string
   place: 'above' | 'below'
+  /** stacking slot when several markers share a bar (0 = closest to the candle) */
+  stack?: number
 }
 
 export type IndicatorShape = ShapeBox | ShapeLine | ShapeMarker
@@ -255,6 +258,7 @@ export const INDICATORS: IndicatorDef[] = [
     },
   },
   makeSmc(),
+  makeConfluence(),
 ]
 
 export function indicatorById(id: string): IndicatorDef | undefined {

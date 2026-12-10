@@ -618,7 +618,8 @@ export class ChartEngine {
         ctx.fillStyle = sh.color
         ctx.textAlign = 'center'
         ctx.textBaseline = sh.place === 'above' ? 'bottom' : 'top'
-        ctx.fillText(sh.text, x, sh.place === 'above' ? y - 5 : y + 5)
+        const off = 5 + (sh.stack ?? 0) * 12
+        ctx.fillText(sh.text, x, sh.place === 'above' ? y - off : y + off)
         ctx.textBaseline = 'middle'
       }
     }
