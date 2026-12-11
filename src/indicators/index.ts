@@ -1,4 +1,5 @@
 import type { Candle } from '../data/types'
+import { makeSessionMap } from './sessions'
 import { makeSmc } from './smc'
 
 export type PlotStyle = 'line' | 'hist'
@@ -40,6 +41,10 @@ export interface ShapeLine {
   dash?: number[]
   label?: string
   labelColor?: string
+  /** where the label sits along the line (default: the right end) */
+  labelPos?: 'start' | 'end'
+  /** which side of the line the label sits on (default: above) */
+  labelSide?: 'above' | 'below'
 }
 
 export interface ShapeMarker {
@@ -255,6 +260,7 @@ export const INDICATORS: IndicatorDef[] = [
     },
   },
   makeSmc(),
+  makeSessionMap(),
 ]
 
 export function indicatorById(id: string): IndicatorDef | undefined {

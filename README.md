@@ -18,6 +18,17 @@ fully custom canvas rendering engine, with no third-party charting library.
   structure (HH/HL/LH/LL), BOS/CHoCH market-structure breaks, order blocks and
   fair-value-gap zones (auto-extended until mitigated/filled), and equal-high/low
   liquidity pools, with a live trend read-out in the legend.
+- **Session Liquidity Map**: an intraday session overlay with Asia / London / NY
+  session ranges. Each session's high and low ("ASIA High", "LNDN Low") extends
+  right until price sweeps it, then fades. It also draws the previous
+  day / week / month highs and lows, with one shared label for levels that
+  coincide ("Prev Day / Month High"). SELL / BUY zones mark the top and bottom
+  25% of the prior day's range. Each trading day gets a buy-vs-sell volume
+  profile with POC and value area, and a VWAP anchored to the day. Times are
+  New York (DST-aware), and the trading day starts at 18:00 New York. A
+  TradingView version lives in
+  [`pine/session-liquidity-map.pine`](pine/session-liquidity-map.pine):
+  paste it into the Pine Editor.
 - **Drawing tools** — trendlines, horizontal levels, Fibonacci retracements, and
   text notes. Select, drag, re-anchor endpoints, delete with `Del`. Saved per
   symbol in `localStorage`.

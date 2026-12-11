@@ -1,0 +1,454 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+//@version=6
+indicator("Session Liquidity Map", shorttitle = "SLM", overlay = true, max_boxes_count = 500, max_lines_count = 500, max_labels_count = 500)
+
+// ════════════════════════════════════════════════════════════════════════════
+//  Session Liquidity Map
+//
+//  • Asia / London / New York session ranges with their highs and lows
+//    ("ASIA High", "LNDN Low", ...), extended right until price sweeps them
+//  • Previous Day / Week / Month highs and lows — coincident levels share
+//    one label, e.g. "Prev Day / Month High"
+//  • SELL ZONE / BUY ZONE — premium and discount extremes of the prior
+//    day's (or week's) range, with the 50% equilibrium line
+//  • Per-day volume profile (buy vs sell volume, POC, value area)
+//  • Day-anchored VWAP
+//
+//  Session times are New York time by default and the "day" follows the
+//  symbol's daily bar (18:00 ET for CME futures such as ES1!/NQ1!).
+// ════════════════════════════════════════════════════════════════════════════
+
+// ───────────────────────────────────────────────────────────── inputs
+G_SES = "Sessions"
+G_LIQ = "Session highs / lows"
+G_HTF = "Previous day / week / month"
+G_ZN  = "Sell / buy zones"
+G_VP  = "Volume profile (per day)"
+G_VW  = "VWAP"
+
+tz           = input.string("America/New_York", "Timezone", group = G_SES)
+boxTransp    = input.int(88, "Box transparency", minval = 0, maxval = 100, group = G_SES)
+showBoxes    = input.bool(true, "Shade session ranges", group = G_SES)
+
+asiaOn   = input.bool(true, "", inline = "asia", group = G_SES)
+asiaName = input.string("ASIA", "", inline = "asia", group = G_SES)
+asiaSess = input.session("2000-0000:1234567", "", inline = "asia", group = G_SES)
+asiaCol  = input.color(#2962ff, "", inline = "asia", group = G_SES)
+
+lonOn    = input.bool(true, "", inline = "lon", group = G_SES)
+lonName  = input.string("LNDN", "", inline = "lon", group = G_SES)
+lonSess  = input.session("0200-0500:1234567", "", inline = "lon", group = G_SES)
+lonCol   = input.color(#f23645, "", inline = "lon", group = G_SES)
+
+nyOn     = input.bool(true, "", inline = "ny", group = G_SES)
+nyName   = input.string("NY AM", "", inline = "ny", group = G_SES)
+nySess   = input.session("0930-1100:1234567", "", inline = "ny", group = G_SES)
+nyCol    = input.color(#089981, "", inline = "ny", group = G_SES)
+
+pmOn     = input.bool(false, "", inline = "pm", group = G_SES)
+pmName   = input.string("NY PM", "", inline = "pm", group = G_SES)
+pmSess   = input.session("1330-1600:1234567", "", inline = "pm", group = G_SES)
+pmCol    = input.color(#ff9800, "", inline = "pm", group = G_SES)
+
+showLiq      = input.bool(true, "Draw session highs / lows", group = G_LIQ)
+extendLiq    = input.bool(true, "Extend until swept", group = G_LIQ)
+fadeSwept    = input.bool(true, "Fade a level once swept", group = G_LIQ)
+maxPending   = input.int(12, "Max unswept levels tracked", minval = 1, maxval = 60, group = G_LIQ)
+keepSessions = input.int(40, "Session boxes kept", minval = 1, maxval = 150, group = G_LIQ)
+
+showPD    = input.bool(true, "Previous day", inline = "htf1", group = G_HTF)
+showPW    = input.bool(true, "Previous week", inline = "htf1", group = G_HTF)
+showPM    = input.bool(true, "Previous month", inline = "htf1", group = G_HTF)
+htfAuto   = input.bool(true, "Use chart text colour", inline = "htf2", group = G_HTF)
+htfColIn  = input.color(#787b86, "", inline = "htf2", group = G_HTF)
+htfPrice  = input.bool(false, "Show price in label", group = G_HTF)
+mergeTick = input.int(4, "Merge labels within (ticks)", minval = 0, group = G_HTF)
+labelOff  = input.int(12, "Label offset (bars)", minval = 0, group = G_HTF)
+
+showZones = input.bool(true, "Show sell / buy zones", group = G_ZN)
+zoneSrc   = input.string("Prev Day", "Range", options = ["Prev Day", "Prev Week"], group = G_ZN)
+zonePct   = input.float(25.0, "Zone depth (% of range)", minval = 1, maxval = 50, step = 1, group = G_ZN)
+sellCol   = input.color(color.new(#f23645, 75), "Sell", inline = "zc", group = G_ZN)
+buyCol    = input.color(color.new(#2962ff, 82), "Buy", inline = "zc", group = G_ZN)
+showEq    = input.bool(true, "Equilibrium (50%) line", group = G_ZN)
+keepZones = input.int(3, "Zones kept", minval = 1, maxval = 20, group = G_ZN)
+
+showVP    = input.bool(true, "Show volume profile", group = G_VP)
+vpRows    = input.int(30, "Rows", minval = 8, maxval = 80, group = G_VP)
+vpWidth   = input.int(35, "Width (% of the day)", minval = 5, maxval = 100, group = G_VP)
+vpVA      = input.int(70, "Value area %", minval = 10, maxval = 100, group = G_VP)
+vpCount   = input.int(3, "Profiles kept", minval = 1, maxval = 8, group = G_VP)
+vpBuyCol  = input.color(#2962ff, "Buy", inline = "vpc", group = G_VP)
+vpSellCol = input.color(#f23645, "Sell", inline = "vpc", group = G_VP)
+vpPocCol  = input.color(#ff9800, "POC", inline = "vpc", group = G_VP)
+
+showVwap  = input.bool(true, "Day-anchored VWAP", inline = "vw", group = G_VW)
+vwapCol   = input.color(#e91e63, "", inline = "vw", group = G_VW)
+
+// ───────────────────────────────────────────────────────────── helpers
+CLEAR    = color.new(#000000, 100)
+intraday = timeframe.isintraday
+tfMs     = timeframe.in_seconds(timeframe.period) * 1000
+newDay   = timeframe.change("D")
+newWeek  = timeframe.change("W")
+newMonth = timeframe.change("M")
+htfCol   = htfAuto ? chart.fg_color : htfColIn
+
+// ───────────────────────────────────────────────────────────── types
+type Session
+    string name
+    string spec
+    color  col
+    bool   active = false
+    float  hi     = na
+    float  lo     = na
+    box    bx
+    line   hiLn
+    line   loLn
+    label  hiLb
+    label  loLb
+
+type Level
+    line  ln
+    label lb
+    float price
+    bool  isHigh
+    color col
+
+type HtfLevel
+    float price
+    int   rank      // 0 = day, 1 = week, 2 = month
+    bool  isHigh
+    int   startT
+
+// ───────────────────────────────────────────────────────────── state
+var array<Session> sessions = array.new<Session>()
+if barstate.isfirst
+    sessions.push(Session.new(asiaName, asiaSess, asiaCol))
+    sessions.push(Session.new(lonName,  lonSess,  lonCol))
+    sessions.push(Session.new(nyName,   nySess,   nyCol))
+    sessions.push(Session.new(pmName,   pmSess,   pmCol))
+
+var array<Level> pending  = array.new<Level>()
+var array<box>   sesBoxes = array.new<box>()
+
+// ───────────────────────────────────────────────────────────── sessions
+method run(Session s, bool inSess) =>
+    if inSess and not s.active
+        // session opens on this bar
+        s.active := true
+        s.hi     := high
+        s.lo     := low
+        if showBoxes
+            s.bx := box.new(bar_index, high, bar_index, low, border_color = color.new(s.col, 60), border_width = 1,
+                 bgcolor = color.new(s.col, boxTransp))
+            sesBoxes.push(s.bx)
+            if sesBoxes.size() > keepSessions
+                sesBoxes.shift().delete()
+        if showLiq
+            s.hiLn := line.new(bar_index, high, bar_index, high, color = s.col, style = line.style_dashed)
+            s.loLn := line.new(bar_index, low, bar_index, low, color = s.col, style = line.style_dashed)
+            s.hiLb := label.new(bar_index, high, s.name + " High", style = label.style_label_lower_left,
+                 color = CLEAR, textcolor = s.col, size = size.tiny)
+            s.loLb := label.new(bar_index, low, s.name + " Low", style = label.style_label_upper_left,
+                 color = CLEAR, textcolor = s.col, size = size.tiny)
+    else if inSess and s.active
+        // session in progress: grow the range
+        s.hi := math.max(s.hi, high)
+        s.lo := math.min(s.lo, low)
+        if showBoxes
+            s.bx.set_top(s.hi)
+            s.bx.set_bottom(s.lo)
+            s.bx.set_right(bar_index)
+        if showLiq
+            s.hiLn.set_xy1(s.hiLn.get_x1(), s.hi)
+            s.hiLn.set_xy2(bar_index, s.hi)
+            s.loLn.set_xy1(s.loLn.get_x1(), s.lo)
+            s.loLn.set_xy2(bar_index, s.lo)
+            s.hiLb.set_xy(bar_index, s.hi)
+            s.loLb.set_xy(bar_index, s.lo)
+    else if not inSess and s.active
+        // session closed on the previous bar: its high / low become liquidity
+        s.active := false
+        if showLiq and extendLiq
+            pending.push(Level.new(s.hiLn, s.hiLb, s.hi, true, s.col))
+            pending.push(Level.new(s.loLn, s.loLb, s.lo, false, s.col))
+            while pending.size() > maxPending
+                pending.shift()   // stop tracking the oldest level; its line stays where it is
+    s
+
+// time() is called for every session on every bar so its results stay consistent
+t0 = time(timeframe.period, asiaSess, tz)
+t1 = time(timeframe.period, lonSess, tz)
+t2 = time(timeframe.period, nySess, tz)
+t3 = time(timeframe.period, pmSess, tz)
+
+if intraday
+    sessions.get(0).run(asiaOn and not na(t0))
+    sessions.get(1).run(lonOn and not na(t1))
+    sessions.get(2).run(nyOn and not na(t2))
+    sessions.get(3).run(pmOn and not na(t3))
+
+    // extend unswept session levels; stop each one at the bar that takes it out
+    if pending.size() > 0
+        for i = pending.size() - 1 to 0
+            Level lv = pending.get(i)
+            lv.ln.set_x2(bar_index)
+            lv.lb.set_x(bar_index)
+            bool swept = lv.isHigh ? high > lv.price : low < lv.price
+            if swept
+                if fadeSwept
+                    lv.ln.set_color(color.new(lv.col, 65))
+                    lv.lb.set_textcolor(color.new(lv.col, 65))
+                pending.remove(i)
+
+// ───────────────────────────────────────────────────────────── previous D / W / M
+[pdH, pdL] = request.security(syminfo.tickerid, "D", [high[1], low[1]], lookahead = barmerge.lookahead_on)
+[pwH, pwL] = request.security(syminfo.tickerid, "W", [high[1], low[1]], lookahead = barmerge.lookahead_on)
+[pmH, pmL] = request.security(syminfo.tickerid, "M", [high[1], low[1]], lookahead = barmerge.lookahead_on)
+
+var int dStartT = na
+var int wStartT = na
+var int mStartT = na
+if newDay or na(dStartT)
+    dStartT := time
+if newWeek or na(wStartT)
+    wStartT := time
+if newMonth or na(mStartT)
+    mStartT := time
+
+var array<line>  htfLines  = array.new<line>()
+var array<label> htfLabels = array.new<label>()
+
+if barstate.islast
+    while htfLines.size() > 0
+        htfLines.pop().delete()
+    while htfLabels.size() > 0
+        htfLabels.pop().delete()
+
+    array<HtfLevel> lvls = array.new<HtfLevel>()
+    if showPD and not na(pdH)
+        lvls.push(HtfLevel.new(pdH, 0, true, dStartT))
+        lvls.push(HtfLevel.new(pdL, 0, false, dStartT))
+    if showPW and not na(pwH)
+        lvls.push(HtfLevel.new(pwH, 1, true, wStartT))
+        lvls.push(HtfLevel.new(pwL, 1, false, wStartT))
+    if showPM and not na(pmH)
+        lvls.push(HtfLevel.new(pmH, 2, true, mStartT))
+        lvls.push(HtfLevel.new(pmL, 2, false, mStartT))
+
+    if lvls.size() > 0
+        array<float> px = array.new<float>()
+        for l in lvls
+            px.push(l.price)
+        array<int> ord = px.sort_indices(order.ascending)
+        float tol  = mergeTick * syminfo.mintick
+        int   xEnd = time + labelOff * tfMs
+        int   i    = 0
+        while i < ord.size()
+            HtfLevel first = lvls.get(ord.get(i))
+            bool hasD    = false
+            bool hasW    = false
+            bool hasM    = false
+            bool allHigh = true
+            bool allLow  = true
+            int  j       = i
+            bool more    = true
+            while more
+                HtfLevel lv = lvls.get(ord.get(j))
+                htfLines.push(line.new(lv.startT, lv.price, xEnd, lv.price, xloc = xloc.bar_time, color = htfCol,
+                     style = lv.rank == 1 ? line.style_dashed : line.style_solid, width = lv.rank == 2 ? 2 : 1))
+                hasD    := hasD or lv.rank == 0
+                hasW    := hasW or lv.rank == 1
+                hasM    := hasM or lv.rank == 2
+                allHigh := allHigh and lv.isHigh
+                allLow  := allLow and not lv.isHigh
+                j += 1
+                more := false
+                if j < ord.size()
+                    more := lvls.get(ord.get(j)).price - first.price <= tol
+            string per = ""
+            if hasD
+                per := "Day"
+            if hasW
+                per := per == "" ? "Week" : per + " / Week"
+            if hasM
+                per := per == "" ? "Month" : per + " / Month"
+            string side = allHigh ? " High" : allLow ? " Low" : ""
+            string txt  = "Prev " + per + side + (htfPrice ? "  " + str.tostring(first.price, format.mintick) : "")
+            htfLabels.push(label.new(xEnd, first.price, txt, xloc = xloc.bar_time, style = label.style_label_left,
+                 color = CLEAR, textcolor = htfCol, size = size.small))
+            i := j
+
+// ───────────────────────────────────────────────────────────── sell / buy zones
+zH = zoneSrc == "Prev Day" ? pdH : pwH
+zL = zoneSrc == "Prev Day" ? pdL : pwL
+zoneNew = zoneSrc == "Prev Day" ? newDay : newWeek
+
+var box   sellBx = na
+var box   buyBx  = na
+var line  eqLn   = na
+var array<box>  zoneBoxes = array.new<box>()
+var array<line> zoneLines = array.new<line>()
+
+if showZones and intraday
+    if zoneNew and not na(zH) and zH > zL
+        float rng = zH - zL
+        sellBx := box.new(bar_index, zH, bar_index, zH - rng * zonePct / 100, border_color = CLEAR, bgcolor = sellCol,
+             text = "SELL ZONE", text_size = size.small, text_color = color.new(sellCol, 0),
+             text_halign = text.align_right, text_valign = text.align_bottom)
+        buyBx := box.new(bar_index, zL + rng * zonePct / 100, bar_index, zL, border_color = CLEAR, bgcolor = buyCol,
+             text = "BUY ZONE", text_size = size.small, text_color = color.new(buyCol, 0),
+             text_halign = text.align_right, text_valign = text.align_top)
+        zoneBoxes.push(sellBx)
+        zoneBoxes.push(buyBx)
+        while zoneBoxes.size() > keepZones * 2
+            zoneBoxes.shift().delete()
+        if showEq
+            eqLn := line.new(bar_index, zL + rng / 2, bar_index, zL + rng / 2, color = color.new(htfCol, 50), style = line.style_dotted)
+            zoneLines.push(eqLn)
+            while zoneLines.size() > keepZones
+                zoneLines.shift().delete()
+    else if not na(sellBx)
+        sellBx.set_right(bar_index)
+        buyBx.set_right(bar_index)
+        if showEq and not na(eqLn)
+            eqLn.set_x2(bar_index)
+
+// ───────────────────────────────────────────────────────────── volume profile
+// Builds one profile from a day's bars. Each bar's volume is spread over the
+// rows its range covers; up bars count as buy volume, down bars as sell volume.
+drawProfile(array<float> hs, array<float> ls, array<float> vs, array<bool> ups, float pHi, float pLo,
+     int x1, int span, array<box> out, array<line> outLines) =>
+    float step = (pHi - pLo) / vpRows
+    if step > 0 and hs.size() > 0
+        array<float> buyV  = array.new<float>(vpRows, 0.0)
+        array<float> sellV = array.new<float>(vpRows, 0.0)
+        for k = 0 to hs.size() - 1
+            float h  = hs.get(k)
+            float l  = ls.get(k)
+            float v  = vs.get(k)
+            int   r1 = math.max(0, math.min(vpRows - 1, math.floor((l - pLo) / step)))
+            int   r2 = math.max(0, math.min(vpRows - 1, math.floor((h - pLo) / step)))
+            for r = r1 to r2
+                float share = v / (r2 - r1 + 1)
+                if h > l
+                    float rLo = pLo + r * step
+                    share := v * math.max(0.0, math.min(h, rLo + step) - math.max(l, rLo)) / (h - l)
+                if ups.get(k)
+                    buyV.set(r, buyV.get(r) + share)
+                else
+                    sellV.set(r, sellV.get(r) + share)
+        array<float> tot = array.new<float>(vpRows, 0.0)
+        float maxV = 0.0
+        float sumV = 0.0
+        int   poc  = 0
+        for r = 0 to vpRows - 1
+            float t = buyV.get(r) + sellV.get(r)
+            tot.set(r, t)
+            sumV += t
+            if t > maxV
+                maxV := t
+                poc  := r
+        // value area: grow outward from the POC until it holds vpVA % of volume
+        int   vaLo = poc
+        int   vaHi = poc
+        float vaV  = tot.get(poc)
+        while vaV < sumV * vpVA / 100 and (vaLo > 0 or vaHi < vpRows - 1)
+            float upV = -1.0
+            float dnV = -1.0
+            if vaHi < vpRows - 1
+                upV := tot.get(vaHi + 1)
+            if vaLo > 0
+                dnV := tot.get(vaLo - 1)
+            if upV >= dnV
+                vaHi += 1
+                vaV  += upV
+            else
+                vaLo -= 1
+                vaV  += dnV
+        if maxV > 0
+            // xloc.bar_index drawings may not reach more than 500 bars into the future
+            int   xCap = bar_index + 450
+            float maxW = math.max(1, span) * vpWidth / 100.0
+            for r = 0 to vpRows - 1
+                if tot.get(r) > 0
+                    bool  inVA = r >= vaLo and r <= vaHi
+                    float rLo  = pLo + r * step
+                    float rHi  = rLo + step
+                    int   wB   = math.round(buyV.get(r) / maxV * maxW)
+                    int   wS   = math.round(sellV.get(r) / maxV * maxW)
+                    int   xB   = math.min(x1 + wB, xCap)
+                    int   xS   = math.min(x1 + wB + wS, xCap)
+                    if xB > x1
+                        out.push(box.new(x1, rHi, xB, rLo, border_color = CLEAR, border_width = 0,
+                             bgcolor = color.new(vpBuyCol, inVA ? 45 : 75)))
+                    if xS > xB
+                        out.push(box.new(xB, rHi, xS, rLo, border_color = CLEAR, border_width = 0,
+                             bgcolor = color.new(vpSellCol, inVA ? 45 : 75)))
+            float pocY = pLo + (poc + 0.5) * step
+            outLines.push(line.new(x1, pocY, math.min(x1 + math.max(1, span), xCap), pocY, color = vpPocCol, width = 1))
+    true
+
+var array<float> dH   = array.new<float>()
+var array<float> dL   = array.new<float>()
+var array<float> dV   = array.new<float>()
+var array<bool>  dUp  = array.new<bool>()
+var int   dStart = na
+var int   dLen   = 0
+var float dHi    = na
+var float dLo    = na
+
+var array<box>  vpDoneBoxes = array.new<box>()
+var array<int>  vpDoneSizes = array.new<int>()
+var array<line> vpDoneLines = array.new<line>()
+var array<int>  vpDoneLineSizes = array.new<int>()
+var array<box>  vpLiveBoxes = array.new<box>()
+var array<line> vpLiveLines = array.new<line>()
+
+if showVP and intraday
+    if newDay and not na(dStart)
+        // close out yesterday's profile (only the recent ones are drawn)
+        if last_bar_time - time <= (vpCount + 3) * 86400000
+            int nBoxes = vpDoneBoxes.size()
+            int nLines = vpDoneLines.size()
+            drawProfile(dH, dL, dV, dUp, dHi, dLo, dStart, bar_index - 1 - dStart, vpDoneBoxes, vpDoneLines)
+            vpDoneSizes.push(vpDoneBoxes.size() - nBoxes)
+            vpDoneLineSizes.push(vpDoneLines.size() - nLines)
+            // the developing profile counts as one, so keep vpCount - 1 finished ones
+            while vpDoneSizes.size() > vpCount - 1
+                int nb = vpDoneSizes.shift()
+                if nb > 0
+                    for k = 1 to nb
+                        vpDoneBoxes.shift().delete()
+                int nl = vpDoneLineSizes.shift()
+                if nl > 0
+                    for k = 1 to nl
+                        vpDoneLines.shift().delete()
+        dLen := bar_index - dStart
+        dH.clear()
+        dL.clear()
+        dV.clear()
+        dUp.clear()
+        dHi := na
+        dLo := na
+    if newDay or na(dStart)
+        dStart := bar_index
+    dH.push(high)
+    dL.push(low)
+    dV.push(nz(volume))
+    dUp.push(close >= open)
+    dHi := na(dHi) ? high : math.max(dHi, high)
+    dLo := na(dLo) ? low : math.min(dLo, low)
+
+    if barstate.islast
+        // developing profile for the current day, redrawn every update
+        while vpLiveBoxes.size() > 0
+            vpLiveBoxes.pop().delete()
+        while vpLiveLines.size() > 0
+            vpLiveLines.pop().delete()
+        drawProfile(dH, dL, dV, dUp, dHi, dLo, dStart, math.max(bar_index - dStart, dLen), vpLiveBoxes, vpLiveLines)
+
+// ───────────────────────────────────────────────────────────── VWAP
+vw = ta.vwap(hlc3, newDay)
+plot(showVwap and intraday and not newDay ? vw : na, "VWAP", color = vwapCol, linewidth = 2, style = plot.style_linebr)

@@ -606,10 +606,16 @@ export class ChartEngine {
         ctx.setLineDash([])
         ctx.lineWidth = 1
         if (sh.label) {
-          const lx = Math.min(this.plotW - 2, Math.max(ax, bx))
+          const atStart = sh.labelPos === 'start'
+          const ly = atStart ? y1 : y2
           ctx.fillStyle = sh.labelColor ?? sh.color
-          ctx.textAlign = 'right'
-          ctx.fillText(sh.label, lx, y2 - 7)
+          if (atStart) {
+            ctx.textAlign = 'left'
+            ctx.fillText(sh.label, Math.max(2, Math.min(ax, bx) + 2), sh.labelSide === 'below' ? ly + 8 : ly - 7)
+          } else {
+            ctx.textAlign = 'right'
+            ctx.fillText(sh.label, Math.min(this.plotW - 2, Math.max(ax, bx)), sh.labelSide === 'below' ? ly + 8 : ly - 7)
+          }
         }
       } else {
         const x = this.xForIndex(sh.x)
