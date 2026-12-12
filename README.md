@@ -28,7 +28,9 @@ fully custom canvas rendering engine, with no third-party charting library.
   New York (DST-aware), and the trading day starts at 18:00 New York. A
   TradingView version lives in
   [`pine/session-liquidity-map.pine`](pine/session-liquidity-map.pine):
-  paste it into the Pine Editor.
+  paste it into the Pine Editor. An OpenMarket version, written in wrun-ts, lives in
+  [`wrun/session-liquidity-map.ts`](wrun/session-liquidity-map.ts): paste it
+  into a blank indicator in OpenMarket's editor.
 - **Drawing tools** — trendlines, horizontal levels, Fibonacci retracements, and
   text notes. Select, drag, re-anchor endpoints, delete with `Del`. Saved per
   symbol in `localStorage`.
